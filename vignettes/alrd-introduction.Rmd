@@ -35,12 +35,11 @@ treated-minus-control contrast, and $\varepsilon_{ij}$ is the outcome error.
 Install the package and dependencies:
 
 ```{r installation, eval=FALSE}
-install.packages("/Users/zhikuan_quan/Documents/ALRD",
-                 repos = NULL, type = "source")
-install.packages("glmnet")
+install.packages("devtools")
+devtools::install_github("zhikuanquan/ALRD")
 ```
 
-The lasso option requires glmnet. This is not a claim of CRAN availability.
+The lasso option requires glmnet, which is automatically installed. This is not a claim of CRAN availability.
 Use `help(package = "ALRD")`, `?fit_alrd`, and the other function help pages.
 
 ## Prepare and check long-format data

@@ -1,7 +1,7 @@
 #' Fit augmented longitudinal residual difference learning
 #'
 #' Estimate a continuous longitudinal treatment contrast in two stages:
-#' fit a main-effect model, then regress the residualized outcome on the
+#' first, fit a main-effect model, then regress the residualized outcome on the
 #' signed treatment multiplied by a covariate basis divided by two.
 #'
 #' @param data Data frame with one row per subject and visit. Use complete,
