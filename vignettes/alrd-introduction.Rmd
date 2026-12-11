@@ -35,7 +35,8 @@ treated-minus-control contrast, and $\varepsilon_{ij}$ is the outcome error.
 Install the package and dependencies:
 
 ```{r installation, eval=FALSE}
-install.packages("ALRD")
+install.packages("/Users/zhikuan_quan/Documents/ALRD",
+                 repos = NULL, type = "source")
 install.packages("glmnet")
 ```
 

@@ -38,6 +38,9 @@ use \code{\link[=estimate_ps]{estimate_ps()}} on one row per subject and map sco
 Authors:
 \itemize{
   \item Zhikuan Quan \email{zkquan@ucdavis.edu}
+  \item Steven Rollins \email{smrollins@health.ucdavis.edu}
+  \item Ana-Maria Iosif \email{aiosif@health.ucdavis.edu}
+  \item Shuai Chen \email{shschen@health.ucdavis.edu}
 }
 
 }

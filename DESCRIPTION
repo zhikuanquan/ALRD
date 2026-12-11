@@ -1,8 +1,12 @@
 Package: ALRD
 Title: Augmented Longitudinal Residual Difference Learning
 Version: 0.0.0.9000
-Authors@R: 
-    person("Zhikuan", "Quan", email = "zkquan@ucdavis.edu", role = c("aut", "cre"))
+Authors@R: c(
+    person("Zhikuan", "Quan", email = "zkquan@ucdavis.edu", role = c("aut", "cre")),
+    person("Steven", "Rollins", email = "smrollins@health.ucdavis.edu", role = "aut"),
+    person("Ana-Maria", "Iosif", email = "aiosif@health.ucdavis.edu", role = "aut"),
+    person("Shuai", "Chen", email = "shschen@health.ucdavis.edu", role = "aut")
+    )
 Author: Zhikuan Quan [aut, cre]
 Maintainer: Zhikuan Quan <zkquan@ucdavis.edu>
 Description: Implements first-version tools for longitudinal residual difference
