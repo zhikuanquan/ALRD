@@ -1,47 +1,116 @@
-# Independent matrix oracle for Equations (3), (5), and (6), fixed V.
-direct_subject_gls <- function(x, y, dat, weights, covariance, rho) {
-  a <- matrix(0, ncol(x), ncol(x))
-  b <- numeric(ncol(x))
-  for (id in unique(dat$id)) {
-    ii <- which(dat$id == id)
+# Unbalanced visits, nonconstant propensities, and interleaved subject rows.
+method_data <- function() {
+  d <- simulate_alrd_data(n = 40, times = c(0, 0.5, 2), scenario = 3, seed = 19)
+  d <- d[-c(2, 8, 20), ]
+  d[sample.int(nrow(d)), ]
+}
+
+# Solve S5 directly with small dense precision blocks, without whitening.
+direct_subject_gls <- function(x, y, dat, weights, covariance, rho, sigma2 = 1) {
+  groups <- split(seq_len(nrow(dat)), dat$id)
+  w <- matrix(0, nrow(dat), nrow(dat))
+  for (ii in groups) {
     tt <- dat$time[ii]
     v <- switch(covariance,
       independence = diag(length(ii)),
-      exchangeable = {z <- matrix(rho, length(ii), length(ii)); diag(z) <- 1; z},
+      exchangeable = (1 - rho) * diag(length(ii)) + rho,
       ar1 = rho ^ abs(outer(tt, tt, "-")))
-    precision <- solve(v) * weights[ii[1]]
-    a <- a + crossprod(x[ii, , drop = FALSE], precision %*% x[ii, , drop = FALSE])
-    b <- b + drop(crossprod(x[ii, , drop = FALSE], precision %*% y[ii]))
+    w[ii, ii] <- solve(sigma2 * v) * weights[ii[1]]
   }
-  drop(solve(a, b))
+  beta <- drop(solve(crossprod(x, w %*% x), crossprod(x, w %*% y)))
+  r <- y - drop(x %*% beta)
+  loss <- vapply(groups, function(ii) {
+    drop(crossprod(r[ii], w[ii, ii, drop = FALSE] %*% r[ii]))
+  }, numeric(1))
+  list(beta = unname(beta), loss = loss)
 }
 
-test_that("LRD and both ALRD stages match subject-weighted matrix objectives", {
-  dat <- simulate_alrd_data(n = 40, times = c(0, 0.5, 2), scenario = 3, seed = 19)
-  dat <- dat[-c(2, 8, 20), ] # unbalanced visits
+test_that("LRD and ALRD match the fixed-V normal equations and subject loss", {
+  dat <- method_data()
   basis <- model.matrix(~ time + z1 + z2, dat)
   design <- basis * dat$treatment / 2
   user_weights <- 1 + dat$id / 40
   received <- ifelse(dat$treatment == 1, dat$propensity, 1 - dat$propensity)
   weights <- user_weights / received
+  plus <- lm(outcome ~ time + z1 + z2, dat, subset = treatment == 1)
+  minus <- lm(outcome ~ time + z1 + z2, dat, subset = treatment == -1)
+  main <- (coef(plus) + coef(minus)) / 2
+  augmented <- dat$outcome - drop(basis %*% main)
   for (covariance in c("independence", "exchangeable", "ar1")) {
     args <- list(data = dat, id = "id", time = "time", treatment = "treatment",
                  outcome = "outcome", covariates = c("time", "z1", "z2"),
                  ps = dat$propensity, weights = user_weights,
                  covariance = covariance, rho = 0.4)
-    lrd <- do.call(fit_lrd, args)
-    alrd <- do.call(fit_alrd, args)
-    direct_lrd <- direct_subject_gls(design, dat$outcome, dat, weights, covariance, 0.4)
-    main <- direct_subject_gls(basis, dat$outcome, dat, weights, covariance, 0.4)
-    residual <- dat$outcome - drop(basis %*% main)
-    delta <- direct_subject_gls(design, residual, dat, weights, covariance, 0.4)
-    expect_equal(unname(lrd$coefficients), unname(direct_lrd), tolerance = 1e-9)
-    expect_equal(unname(alrd$main_model$coefficients), unname(main), tolerance = 1e-9)
-    expect_equal(unname(alrd$coefficients), unname(delta), tolerance = 1e-9)
-    expect_equal(predict_ite(alrd), unname(drop(basis %*% delta)), tolerance = 1e-9)
-    args$data$treatment <- (dat$treatment + 1) / 2
-    expect_equal(do.call(fit_alrd, args)$coefficients, alrd$coefficients)
-    expect_equal(do.call(fit_lrd, args)$coefficients, lrd$coefficients)
+    for (f in list(fit_lrd, fit_alrd)) {
+      fit <- do.call(f, args)
+      y <- if (inherits(fit, "alrd_fit")) augmented else dat$outcome
+      oracle <- direct_subject_gls(design, y, dat, weights, covariance, 0.4)
+      expect_equal(unname(fit$coefficients), oracle$beta, tolerance = 1e-9)
+      expect_equal(predict_ite(fit), as.numeric(basis %*% oracle$beta))
+      expect_equal(fit$subject_loss[names(oracle$loss)], oracle$loss)
+      expect_equal(fit$empirical_loss, mean(oracle$loss))
+      if (inherits(fit, "alrd_fit")) {
+        expect_equal(unname(fit$main_model$coefficients), unname(main))
+        expect_equal(unname(fit$main_effect), as.numeric(basis %*% main))
+      }
+      binary <- args
+      binary$data$treatment <- (dat$treatment + 1) / 2
+      expect_equal(do.call(f, binary)$coefficients, fit$coefficients)
+    }
+  }
+})
+
+test_that("pooled observed-arm residuals fix V before either contrast fit", {
+  d <- method_data()
+  plus <- lm(outcome ~ time + z1 + z2, d, subset = treatment == 1)
+  minus <- lm(outcome ~ time + z1 + z2, d, subset = treatment == -1)
+  e <- d$outcome - ifelse(d$treatment == 1, predict(plus, d), predict(minus, d))
+  products <- unlist(lapply(split(e, d$id), function(x) combn(x, 2, prod)))
+  sigma2 <- mean(e^2)
+  rho <- mean(products) / sigma2
+  main <- (predict(plus, d) + predict(minus, d)) / 2
+  for (f in list(fit_lrd, fit_alrd)) {
+    fit <- f(d, id, time, treatment, outcome, "z1", ps = 0.5,
+             main_covariates = c("time", "z1", "z2"), covariance = "exchangeable")
+    other <- f(d, id, time, treatment, outcome, c("time", "z2"), ps = d$propensity,
+               main_covariates = c("time", "z1", "z2"), covariance = "exchangeable")
+    expect_equal(fit$rho_estimation$iterations, 1L)
+    expect_equal(fit$rho, rho)
+    expect_equal(fit$sigma2, sigma2)
+    expect_equal(other$rho, rho)
+    expect_equal(other$sigma2, sigma2)
+    y <- if (inherits(fit, "alrd_fit")) d$outcome - main else d$outcome
+    oracle <- direct_subject_gls(model.matrix(~ z1, d) * d$treatment / 2, y, d,
+                                 rep(2, nrow(d)), "exchangeable", rho, sigma2)
+    expect_equal(unname(fit$coefficients), oracle$beta)
+    expect_equal(fit$empirical_loss, mean(oracle$loss))
+  }
+})
+
+test_that("baseline propensity is fitted once per subject and mapped to input order", {
+  d <- method_data()
+  base <- d[!duplicated(d$id), ]
+  model <- glm(I(treatment == 1) ~ z1 + z2, base, family = binomial())
+  ps <- as.numeric(fitted(model))[match(d$id, base$id)]
+  for (f in list(fit_lrd, fit_alrd)) {
+    fit <- f(d, id, time, treatment, outcome, "time", ps_covariates = c("z1", "z2"))
+    expect_equal(unname(fit$propensity_scores), ps)
+    expect_equal(unname(fit$propensity_for_received), ifelse(d$treatment == 1, ps, 1 - ps))
+  }
+})
+
+test_that("treatment, propensity, and positive weights must be subject-level", {
+  d <- method_data()
+  changed <- d
+  changed$treatment[1] <- -d$treatment[1]
+  for (f in list(fit_lrd, fit_alrd)) {
+    expect_error(f(changed, id, time, treatment, outcome, "z1", ps = 0.5), "treatment")
+    expect_error(f(d, id, time, treatment, outcome, "z1", ps = 0.4 + d$time / 10),
+                 "ps|propensity")
+    for (w in list(1 + d$time, as.numeric(d$id != 1))) {
+      expect_error(f(d, id, time, treatment, outcome, "z1", ps = 0.5, weights = w),
+                   "weight")
+    }
   }
 })
 

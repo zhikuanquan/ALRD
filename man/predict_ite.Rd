@@ -2,51 +2,68 @@
 % Please edit documentation in R/predict_ite.R
 \name{predict_ite}
 \alias{predict_ite}
+\alias{predict.alrd_fit}
+\alias{predict.lrd_fit}
 \title{Predict individualized treatment-effect contrasts}
 \usage{
 predict_ite(object, newdata = NULL, ...)
+
+\method{predict}{alrd_fit}(object, newdata = NULL, type = c("ite", "average"), ...)
+
+\method{predict}{lrd_fit}(object, newdata = NULL, type = c("ite", "average"), ...)
 }
 \arguments{
-\item{object}{Object returned by \code{\link[=fit_lrd]{fit_lrd()}} or \code{\link[=fit_alrd]{fit_alrd()}}.}
+\item{object}{A model returned by \code{\link[=fit_alrd]{fit_alrd()}}.}
 
-\item{newdata}{Data frame with every covariate used for fitting. NULL uses
-the stored training data. Treatment, outcome, id and time are not required
-unless included among covariates.}
+\item{newdata}{Data frame containing the raw ITE predictors. Supply the
+original identifier column for subject averages. NULL uses training rows.}
 
-\item{...}{Reserved for future extensions; currently unused.}
+\item{...}{Passed to the fitted model's \code{predict()} method by \code{predict_ite()}.
+Additional arguments other than \code{type} are unsupported.}
+
+\item{type}{"ite" returns one contrast per row. "average" gives the
+arithmetic mean of the supplied contrasts within each subject.}
 }
 \value{
-Numeric vector of ITE estimates in newdata order for complete numeric
-bases. With NULL, uses training-row order. Missing values and incompatible
-factor encoding can violate length or finiteness; see Details.
+Numeric contrasts in input-row order. For \code{type = "average"},
+a named numeric vector in order of first subject appearance.
 }
 \description{
-Evaluate the fitted ITE basis for an LRD or ALRD object.
-This S3 generic returns a treated-minus-control mean contrast, not a
-potential outcome, treatment probability, or confidence interval.
+Evaluate the treated-minus-control mean contrast at each supplied visit or
+average it over each subject's supplied visits.
 }
 \details{
-Prediction computes B(X) * beta. Positive values favor the treated arm only
-when larger outcomes are preferred. Negative values favor the control arm
-under that same convention. For baseline treatment, a sign that varies across
-visits does not define a validated treatment-switching policy.
+\code{predict_ite(fit, newdata)} and \code{predict(fit, newdata)} evaluate the same
+contrast. Predictions preserve training factor coding and fitted formula
+transformations, including spline knots. Direct formula terms such as
+\code{scale(x)}, \code{poly(x, 2)} and \code{splines::ns(x, df = 3)} retain their fitted
+parameters when predicting a single visit. Supply precomputed columns using
+the original definitions. Missing values, nonfinite predictors and unseen
+categorical levels cause an error. After rank-deficient least squares, new
+rows must lie in the fitted design's row space so predictions do not
+depend on which redundant columns were dropped. Treatment, outcome and first-stage-only
+covariates are unnecessary.
 
-Supply the same precomputed basis columns as in training. Missing covariate
-columns cause an error. Missing values may cause model.matrix() to drop rows
-silently, so check complete.cases() and output length. Factor levels and
-contrasts are not fully retained by fitted objects: preserve their training
-encoding, or use explicitly prepared numeric dummy columns with a fixed basis.
-Novel or reordered factor levels are not reliably handled.
+To average over a planned schedule with missing visits, supply a prediction
+grid covering that schedule. By default only observed visits are available.
+Positive contrasts favor treatment when larger outcomes are preferred.
+Time-varying contrasts under baseline assignment do not justify switching
+treatment between visits.
 }
 \examples{
-dat <- simulate_alrd_data(n = 60, seed = 6)
-fit <- fit_alrd(dat, id, time, treatment, outcome,
-                covariates = c("time", "z1", "time_z1"), ps = 0.5)
-grid <- data.frame(time = 1:5, z1 = 0.5)
-grid$time_z1 <- grid$time * grid$z1
-grid$estimated_ite <- predict_ite(fit, grid)
-grid
+data("alrd_study", package = "ALRD")
+fit <- fit_alrd(
+  data = alrd_study, id = id, time = month,
+  treatment = treatment, outcome = score, covariates = ~ month * baseline,
+  main_covariates = ~ month * (age + baseline + prior),
+  ps_covariates = ~ age + baseline + prior,
+  covariance = "exchangeable"
+)
+profiles <- expand.grid(id = c("A", "B"), month = c(3, 6, 9, 12))
+profiles$baseline <- ifelse(profiles$id == "A", 40, 65)
+predict_ite(object = fit, newdata = profiles)
+predict_ite(object = fit, newdata = profiles, type = "average")
 }
 \seealso{
-\code{\link[=fit_alrd]{fit_alrd()}}, \code{\link[=fit_lrd]{fit_lrd()}}
+\code{\link[=fit_alrd]{fit_alrd()}}
 }

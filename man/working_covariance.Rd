@@ -2,70 +2,89 @@
 % Please edit documentation in R/working_covariance.R
 \name{working_covariance}
 \alias{working_covariance}
-\title{Build subject-specific working correlation matrices}
+\alias{covariance_blocks}
+\title{Build subject-specific working covariance matrices}
 \usage{
 working_covariance(
   data,
   id,
   time,
   covariance = c("independence", "exchangeable", "ar1"),
-  rho = NULL
+  rho = NULL,
+  sigma2 = 1
 )
+
+covariance_blocks(object)
 }
 \arguments{
 \item{data}{Data frame with complete identifiers and numeric measurement times.}
 
 \item{id}{Subject identifier column name or bare column.}
 
-\item{time}{Numeric time column name or bare column. Each subject's rows
-are sorted by this column in the returned matrix.}
+\item{time}{Numeric time column name or bare column. Times must be finite
+and distinct within each subject. Matrices follow ascending time order.}
 
-\item{covariance}{"independence" (default), "exchangeable", or "ar1".}
+\item{covariance}{\code{"independence"} (default), \code{"exchangeable"}, \code{"ar1"},
+or a fixed covariance supplied as a matrix, a list named by subject ID,
+or a function of one sorted numeric time vector returning a matrix.
+Each matrix must be symmetric positive definite, in ascending time order.
+Fixed matrices include their variance scale. Omit \code{rho} and \code{sigma2} for them.}
 
 \item{rho}{Correlation parameter strictly between -0.99 and 0.99.
-NULL gives zero for independence and 0.3 otherwise.
-This inspection function does not estimate rho.}
+\code{NULL} gives zero for independence and 0.3 otherwise.
+This inspection function does not estimate \code{rho}.}
+
+\item{sigma2}{Positive common variance, default one. To reconstruct the
+working covariance used in a fit, supply its \code{covariance}, \code{rho} and \code{sigma2}.}
+
+\item{object}{A fitted \code{\link[=fit_alrd]{fit_alrd()}} object.}
 }
 \value{
-Named list of square numeric correlation matrices, one per subject.
+Named list of square numeric covariance matrices, one per subject.
 Invalid correlation domains cause an informative error.
 }
 \description{
-Construct the working correlation matrices used by LRD and ALRD fitting.
-Despite the function name these are unit-diagonal correlations, without a
-marginal variance model.
+Use \code{working_covariance()} to inspect a proposed covariance structure.
+Use \code{covariance_blocks()} to recover the matrices used by \code{\link[=fit_alrd]{fit_alrd()}}.
 }
 \details{
-Independence returns an identity matrix. Exchangeable correlation has
+Independence gives a diagonal covariance with entries \code{sigma2}. Exchangeable correlation has
 off-diagonal entries \eqn{\rho}{rho}. For a subject with \eqn{m > 1}{m > 1} measurements, positive
 definiteness requires \eqn{-1/(m-1) < \rho < 1}{-1/(m-1) < rho < 1}.
-Invalid values are rejected. Iterative exchangeable updates in the fitting
-functions stay above the lower bound for the largest subject block.
+First-stage exchangeable estimates from \code{\link[=fit_alrd]{fit_alrd()}} stay above the
+lower bound for the largest subject block.
 
-The AR(1) entries are
-\deqn{(V_i)_{jk} = \rho^{|t_{ij}-t_{ik}|}.}{V_i[j, k] = rho^abs(time[j] - time[k]).}
-This uses actual numeric time
-gaps rather than visit positions. Use positive rho with fractional times:
-negative rho with fractional gaps and repeated AR(1) times are rejected.
-AR(1) matrices are checked for numerical positive definiteness. Numeric
-measurement times must be finite. Changing time units changes the interpretation
-of rho.
+The AR(1) covariance entries are
+\deqn{(V_i)_{jk} = \sigma^2 \rho^{|t_{ij}-t_{ik}|}.}{V_i[j, k] = sigma2 * rho^abs(time[j] - time[k]).}
+The exponent is the elapsed time between measurements. For example,
+visits at months 1 and 4 have correlation \code{rho^3} when time is measured in
+months. Changing time units changes the interpretation of \code{rho}. Use
+nonnegative \code{rho} for fractional gaps. The function checks the numerical
+positive definiteness of AR(1) matrices.
+
+A single supplied matrix must match every subject's visit count. A function
+can adapt to irregular times and unequal counts. Use a common rule for both
+arms. Any external blocks must be prespecified independently of held-out
+outcomes. The function \code{covariance_blocks()} recovers the actual blocks of a
+completed fit, including custom matrices, without re-estimating parameters.
 }
 \section{Ordering}{
 
-The list follows split()'s subject-group ordering and is named by subject.
-Matrix rows and columns correspond to ascending times within each subject;
-the matrices do not contain row identifiers. Match by subject name, not by
-assuming that list order equals the input order.
+The list follows the group order of \code{split()}. Match matrices to subjects
+by name because list order may differ from input order. Matrix rows and
+columns correspond to ascending times within each subject.
 }
 
 \examples{
 visits <- data.frame(id = c("b", "a", "a", "b"),
                      time = c(2, 0, 2, 0))
-matrices <- working_covariance(visits, id, time, "ar1", rho = 0.5)
+matrices <- working_covariance(data = visits, id = id, time = time,
+                               covariance = "ar1", rho = 0.5)
+# Visits two time units apart have correlation 0.5^2.
 matrices[["a"]]
-eigen(matrices[["a"]], symmetric = TRUE)$values
+decay <- function(t) exp(-abs(outer(t, t, "-")) / 2)
+working_covariance(data = visits, id = id, time = time, covariance = decay)
 }
 \seealso{
-\code{\link[=fit_alrd]{fit_alrd()}}, \code{\link[=fit_lrd]{fit_lrd()}}
+\code{\link[=fit_alrd]{fit_alrd()}}, \code{\link[=random_slope_covariance]{random_slope_covariance()}}
 }

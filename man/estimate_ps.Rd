@@ -4,7 +4,13 @@
 \alias{estimate_ps}
 \title{Estimate treated-arm propensity scores}
 \usage{
-estimate_ps(data, treatment, covariates, trim = c(0.01, 0.99))
+estimate_ps(
+  data,
+  treatment,
+  covariates,
+  trim = c(0.01, 0.99),
+  ps_method = "logistic"
+)
 }
 \arguments{
 \item{data}{Complete data frame. For baseline treatment assignment, use
@@ -14,45 +20,61 @@ one row per subject with baseline confounders.}
 or -1/1, logical, two-level factor (second level treated), or character
 (alphabetically second value treated). Prefer explicit numeric coding.}
 
-\item{covariates}{Nonempty character vector of existing covariate columns.
+\item{covariates}{Baseline column names or a one-sided formula with an intercept.
+Use character(0) for an intercept-only model.
 An intercept is automatically included.}
 
 \item{trim}{Numeric length-two vector of lower and upper clipping bounds,
-satisfying 0 < lower < upper < 1; default c(0.01, 0.99).}
+satisfying 0 < lower < upper < 1, default c(0.01, 0.99).}
+
+\item{ps_method}{Use \code{"logistic"} for a binomial generalized linear model,
+\code{\link[=ridge_ps]{ridge_ps()}} for penalized logistic regression, or a function accepting
+\code{x}, \code{y} and \code{newx} and returning one treated-arm probability per row of
+\code{newx}. Both design matrices include an intercept. The training response
+\code{y} is coded 0 for control and 1 for treatment.}
 }
 \value{
-A list with model (binomial glm), scores (one clipped probability
-per input row), treatment (column name), covariates (column names), and
-trim (the clipping bounds).
+A list with \code{model} (binomial glm for \code{"logistic"}, otherwise NULL),
+\code{scores} (one clipped probability per input row), \code{treatment} (column
+name), \code{covariates} (column names), \code{trim} (the clipping bounds) and
+\code{raw_scores} (unclipped probabilities). For \code{\link[=ridge_ps]{ridge_ps()}}, \code{learner}
+contains details of the penalized fit.
 }
 \description{
-Fit an additive logistic regression and clip its fitted probabilities.
-The output is P(treated | covariates), not the probability of the arm received.
+Estimate the conditional probability of receiving treatment and clip
+fitted probabilities to prespecified limits.
 }
 \details{
-This function has no id argument and fits one logistic-regression row per
-input row. Applying it directly to repeated data overweights subjects with
-more visits. Post-treatment covariates should not be used to model baseline
-assignment. Internally, \code{\link[=fit_alrd]{fit_alrd()}} calls it on the full long data when ps
-is NULL, using the same covariates as the outcome basis.
+This function uses one observation per input row. Applying it directly
+to repeated data overweights subjects with more visits. Use baseline
+covariates observed before assignment. In a randomized study with known
+treatment probability, supply it directly in \code{ps}.
 
-Clipping changes probabilities without removing observations and is not a
-remedy for a lack of overlap. Inspect score distributions by treatment and
-the fitted model's convergence. model contains the unclipped glm fit;
-scores contains clipped probabilities. No cross-fitting, balance diagnostic,
-or dedicated separation handling is provided.
+To refit the propensity model within each validation split,
+pass \code{ps_method} and \code{ps_covariates} directly to \code{\link[=fit_alrd]{fit_alrd()}}
+with \code{ps = NULL}. The fitter uses one row per subject for assignment estimation.
+
+Clipping changes probabilities without removing observations. Inspect
+unclipped scores by treatment for limited overlap before fitting the contrast.
+Failure of logistic regression to converge stops estimation. Check for
+separation, combine sparse levels where justified or consider \code{\link[=ridge_ps]{ridge_ps()}}. The returned probabilities are in-sample estimates.
 }
 \examples{
-dat <- simulate_alrd_data(n = 100, scenario = 3, seed = 10)
-baseline <- dat[!duplicated(dat$id), ]
-ps_fit <- estimate_ps(baseline, treatment,
-                      covariates = c("z1", "z2", "z11", "z12"))
-ps_rows <- ps_fit$scores[match(dat$id, baseline$id)]
-range(ps_rows)
-fit <- fit_alrd(dat, id, time, treatment, outcome,
-                covariates = c("time", "z1", "z2"), ps = ps_rows)
-head(predict_ite(fit))
+data("alrd_study", package = "ALRD")
+people <- alrd_study[!duplicated(alrd_study$id), ]
+ps_fit <- estimate_ps(data = people, treatment = treatment,
+                      covariates = ~ age + baseline + prior)
+p <- ps_fit$scores[match(alrd_study$id, people$id)]
+range(ps_fit$raw_scores)
+fit <- fit_alrd(
+  data = alrd_study, id = id, time = month,
+  treatment = treatment, outcome = score, covariates = ~ month * baseline,
+  main_covariates = ~ month * (age + baseline + prior),
+  ps = p,
+  covariance = "exchangeable"
+)
+head(predict_ite(object = fit))
 }
 \seealso{
-\code{\link[=fit_alrd]{fit_alrd()}}, \code{\link[=fit_lrd]{fit_lrd()}}
+\code{\link[=fit_alrd]{fit_alrd()}}, \code{\link[=ridge_ps]{ridge_ps()}}, \code{\link[=plot_overlap]{plot_overlap()}}, \code{\link[=balance_alrd]{balance_alrd()}}
 }

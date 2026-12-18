@@ -1,181 +1,113 @@
 # ALRD
 
-## Documentation and development status
+*Zhikuan Quan, Steven Michael Rollins, Ana-Maria Iosif, Shuai Chen*
 
-Start with the [package usage guide](docs/package_usage_guide.md) or the
-executable vignette `vignette("alrd-introduction", package = "ALRD")`.
-Run `Rscript scripts/build_help.R` from this repository to generate the
-browsable function manual at `output/help/index.html`.
+Augmented longitudinal robust direct learning (ALRD) estimates how the
+mean difference between two treatments changes over time for people with
+a given baseline profile. It works with one binary treatment assigned at
+baseline and a continuous outcome measured repeatedly.
 
-This is a development prototype. Read the
-[code review and collaborator tasks](docs/code_review_and_collaborator_tasks.md)
-for current prediction, covariance, weighting, and validation limitations before
-using it for a substantive analysis.
+## Install ALRD 0.1.0
 
-`ALRD` implements the longitudinal robust direct learning methods from
-*Doubly Robust Estimation of Individualized Treatment Effects in
-Longitudinal Data*. The package directly estimates time-specific
-individualized treatment effects (ITEs) from repeated outcome
-measurements while accounting for within-subject correlation.
+Use R 4.1 or later. From the directory containing the source archive, run
 
-The paper writes treatment as $T_i = 1$ for treatment and $T_i = -1$ for
-control and uses the decomposition
-
-$$
-Y_{ij} = m(X_{ij}) + \frac{T_i}{2}\delta(X_{ij}) + \varepsilon_{ij}.
-$$
-
-This package accepts treatment coded as either `-1/1` or `0/1`;
-internally the learning objective is fit on the `-1/1` scale.
-
-## Algorithms
-
-`fit_lrd()` fits LRD-Learning by minimizing the inverse-propensity
-weighted longitudinal loss
-
-$$
-\sum_{i=1}^{n} \frac{1}{\pi_{T_i}(Z_i)}
-\left\lbrace\mathbf{Y}_i - \frac{T_i}{2}\mathbf{f}(\mathbf{X}_i)\right\rbrace^{\mathsf{T}}
-V_i^{-1}
-\left\lbrace\mathbf{Y}_i - \frac{T_i}{2}\mathbf{f}(\mathbf{X}_i)\right\rbrace.
-$$
-
-Here $\pi_{T_i}(Z_i)$ is the probability of the treatment received,
-$V_i$ is the working correlation matrix, and bold symbols collect a
-subject's repeated measurements.
-
-`fit_alrd()` fits ALRD-Learning with the paper's two-stage
-augmentation:
-
-1. Estimate the main effect $m(X)$ from the weighted working covariance
-   loss.
-2. Estimate the ITE from the augmented outcome $Y_{ij} - \widehat{m}(X_{ij})$
-   using $T_i f(X_{ij})/2$.
-
-For `fit_alrd()`, use `penalty = "none"` for the non-penalized version
-and `penalty = "lasso"` for lasso variable selection. The lasso version
-uses clustered cross-validation, so all repeated measurements from the
-same subject stay in the same fold. By default, it refits the selected
-ITE terms without penalty to reduce shrinkage bias, matching the
-real-data analysis strategy in the paper.
-
-For exchangeable and AR(1) working covariance structures, `rho` is estimated
-iteratively when it is omitted. The fitting functions repeat: fit the model,
-estimate `rho` from residuals, and refit until convergence. To fix the working
-correlation instead, pass `rho` directly, for example `rho = 0.5`.
-
-Key lasso outputs include:
-
-``` text
-fit$lambda              # selected lambda
-fit$lambda_1se          # one-SE lambda
-fit$lasso_coefficients  # penalized ITE coefficients
-fit$coefficients        # final coefficients, refit if refit = TRUE
-fit$selected_terms      # selected ITE design terms
-fit$selected_covariates # selected treatment-effect covariates
-fit$main_model          # first-stage main-effect fit
+```r
+install.packages("ALRD_0.1.0.tar.gz", repos = NULL, type = "source")
 ```
 
-## Installation
+The example below uses only the package and standard R libraries. For
+lasso or elastic net, also install `glmnet`. The optional additive and
+random-intercept models use `mgcv` and `nlme`, respectively.
 
-``` r
-install.packages(c("devtools", "roxygen2", "testthat", "glmnet"))
-devtools::install()
-```
+## Fit a model
 
-## Toy Simulation Example
+Suppose you want to know whether the benefit of a program depends on
+initial function. In `alrd_study`, 300 people chose the program (1) or
+usual care (−1). Each row records one person's function score at one
+visit. Higher scores indicate better function. We use only the observed
+columns of this simulated study.
 
-`simulate_alrd_data()` follows the paper's simulation structure: five
-repeated measurements, baseline continuous and binary covariates, a
-random subject intercept inducing exchangeable correlation, and
-scenarios with correct or misspecified main-effect and propensity-score
-models.
-
-``` r
+```r
 library(ALRD)
-
-dat <- simulate_alrd_data(
-  n = 120,
-  scenario = 1,
-  main_effect_size = "large",
-  correlated = TRUE,
-  seed = 1
-)
-
-ite_covariates <- c(
-  "time",
-  paste0("z", 1:20),
-  paste0("time_z", 1:20)
-)
+data("alrd_study", package = "ALRD")
+d <- alrd_study[, c("id", "month", "treatment", "age",
+                    "baseline", "prior", "score")]
+d <- transform(d,
+               u = (month - 3) / 9,
+               b = (baseline - 50) / 10,
+               a = (age - 50) / 10)
 ```
 
-### Non-Penalized ALRD
+Here `u` runs from 0 at month 3 to 1 at month 12. The variables `b`
+and `a` count tens of score points and years above 50. In `covariates`,
+`u * b` lets the program difference change with time, baseline score and
+their interaction. The outcome models in `main_covariates` also use age
+and previous therapy (`prior`) to predict scores in each arm.
 
-``` r
-fit_np <- fit_alrd(
-  data = dat,
-  id = "id",
-  time = "time",
-  treatment = "treatment",
-  outcome = "outcome",
-  covariates = ite_covariates,
-  ps = 0.5,
-  penalty = "none",
+```r
+fit <- fit_alrd(
+  data = d, id = id, time = month, treatment = treatment, outcome = score,
+  covariates = ~ u * b,
+  main_covariates = ~ u * (a + b + prior),
+  ps_covariates = ~ age + baseline + prior,
   covariance = "exchangeable"
 )
-
-head(predict_ite(fit_np, dat))
+coef(fit)
+fit$rho_estimation$converged
 ```
 
-### Lasso ALRD With Unpenalized Refit
+Because participants chose their treatment, `ps_covariates` specifies
+baseline predictors for estimating the probability of choosing the
+program. In a randomized study with equal allocation, replace that
+argument with `ps = 0.5`. The exchangeable model estimates one working
+correlation for all pairs of visits within a person.
 
-``` r
-fit_lasso <- fit_alrd(
-  data = dat,
-  id = "id",
-  time = "time",
-  treatment = "treatment",
-  outcome = "outcome",
-  covariates = ite_covariates,
-  ps = 0.5,
-  penalty = "lasso",
-  refit = TRUE,
-  nfolds = 5,
-  seed = 10,
-  covariance = "exchangeable"
-)
+## Check overlap, weights and covariate balance
 
-fit_lasso$lambda
-fit_lasso$selected_covariates
-head(predict_ite(fit_lasso, dat))
+```r
+plot_overlap(object = fit)
+by_arm <- alrd_diagnostics(object = fit)$by_arm
+by_arm[, c("arm", "subjects", "min_received", "max_weight")]
 ```
 
-### Evaluating ITE Recovery
+Look for ranges of treatment probability with few participants in one
+arm. A small probability of receiving the treatment a person actually
+received (`min_received`) can lead to a large inverse probability weight
+(`max_weight`). Check influential observations and consider whether the
+data support a comparison for the profiles of interest.
 
-The simulation data include the true time-specific ITE, so a quick check
-can compare the predicted ITE with the truth.
+For observational studies, also check whether weighting brings the
+baseline means closer. The diagnostic counts each person once and
+compares the groups before and after weighting.
 
-``` r
-pred <- predict_ite(fit_lasso, dat)
-cor(pred, dat$true_ite, method = "spearman")
-mean(abs(pred - dat$true_ite))
+```r
+bal <- balance_alrd(object = fit, data = d,
+                    covariates = ~ age + baseline + prior)
+bal[, c("covariate", "smd_before", "smd_after")]
 ```
 
-## Development
+For prior therapy, the absolute standardized mean difference falls
+from 0.583 to 0.072. Similar means can coexist with limited overlap,
+and unmeasured confounding may remain.
 
-``` r
-devtools::document()
-devtools::test()
-devtools::check()
+## Predict the difference at each visit
+
+For a new profile with a baseline score of 50, supply the predictors
+used by the contrast model on the same scales as in the fit.
+
+```r
+profile <- data.frame(month = c(3, 6, 9, 12), baseline = 50)
+profile <- transform(profile, u = (month - 3) / 9, b = (baseline - 50) / 10)
+profile$ite <- predict_ite(object = fit, newdata = profile, type = "ite")
+profile[c("month", "ite")]
 ```
 
-Additional documentation:
+At month 3 both `u` and `b` are zero, so the fitted intercept is the
+estimated program minus usual-care difference of 2.87 points. By month
+12 it is 5.77 points. Both differences favor the program for this
+profile. These estimates compare group means conditional on the profile.
 
-- [Package usage guide](docs/package_usage_guide.md)
-- [Repository contents and GitHub Desktop guide](docs/repository_contents.md)
-- [Collaborator onboarding guide](docs/collaborator_onboarding.md)
-- [GitHub collaboration workflow](docs/github_collaboration_workflow.md)
-
-## Version tracker
-
-See [NEWS.md](NEWS.md) for the package development log.
+See the [step-by-step tutorial](docs/package_usage_guide.md) or run
+`vignette("alrd-introduction", package = "ALRD")` for guidance on your
+own data. Use `?alrd_study` for variable definitions, `?fit_alrd` for
+model options and `?validate_alrd` for evaluation on held-out subjects.

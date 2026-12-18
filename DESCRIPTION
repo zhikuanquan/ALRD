@@ -1,24 +1,39 @@
 Package: ALRD
-Title: Augmented Longitudinal Residual Difference Learning
-Version: 0.0.0.9000
+Title: Augmented Longitudinal Robust Direct Learning
+Version: 0.1.0
 Authors@R: c(
     person("Zhikuan", "Quan", email = "zkquan@ucdavis.edu", role = c("aut", "cre")),
-    person("Steven", "Rollins", email = "smrollins@health.ucdavis.edu", role = "ctb"),
-    person("Ana-Maria", "Iosif", email = "aiosif@health.ucdavis.edu", role = "ctb"),
-    person("Shuai", "Chen", email = "shschen@health.ucdavis.edu", role = "ctb")
-    )
-Author: Zhikuan Quan [aut, cre]
+    person(c("Steven", "Michael"), "Rollins", role = "aut"),
+    person("Ana-Maria", "Iosif", role = "aut"),
+    person("Shuai", "Chen", role = "aut"))
+Author: Zhikuan Quan [aut, cre],
+    Steven Michael Rollins [aut],
+    Ana-Maria Iosif [aut],
+    Shuai Chen [aut]
 Maintainer: Zhikuan Quan <zkquan@ucdavis.edu>
-Description: Implements first-version tools for longitudinal residual difference
-    learning (LRD) and augmented longitudinal residual difference learning (ALRD)
-    for estimating individualized treatment effects from longitudinal data.
+Description: Estimates individualized treatment effects for repeated
+    continuous outcomes using augmented longitudinal robust direct learning
+    (ALRD). The estimator holds first-stage nuisance estimates fixed while
+    minimizing a subject-level quadratic loss. Supports formula-based designs,
+    regularized contrasts, marginal and mixed-effects outcome models,
+    user-defined nuisance estimators, subject-level validation and diagnostics
+    for propensity score overlap, inverse probability weights and baseline
+    covariate balance.
 License: MIT + file LICENSE
 Encoding: UTF-8
+LazyData: true
+LazyDataCompression: xz
 Roxygen: list(markdown = TRUE)
 Depends:
     R (>= 4.1.0)
+Imports:
+    graphics,
+    stats
 Suggests:
     glmnet,
+    mgcv,
+    nlme,
+    splines,
     knitr,
     rmarkdown,
     testthat (>= 3.0.0)

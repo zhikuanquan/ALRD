@@ -1,67 +1,32 @@
-#' Simulate continuous longitudinal treatment-effect data
-#'
-#' Generate repeated continuous outcomes with baseline binary treatment,
-#' known propensity scores, main effects, and treatment contrasts.
-#' This is a simulation helper; correspondence with the underlying method
-#' paper must be verified separately before claiming exact replication.
-#'
-#' @param n Positive integer number of independent subjects, default 200.
-#' @param times Nonempty numeric vector of distinct, finite visit times,
-#'   default 1:5. All subjects use the same schedule.
-#' @param scenario Integer 1 through 5. See the scenario definitions below.
-#' @param main_effect_size "large" (default) or "small"; scales the coefficients
-#'   entering the main effect before any squaring.
-#' @param correlated Logical; whether baseline covariates arise from correlated
-#'   latent normal variables. This does not control outcome error correlation.
-#' @param seed Optional seed passed to set.seed(). This changes the caller's
-#'   global random-number state.
-#'
-#' @details
-#' Outcomes follow Y = true_main + treatment * true_ite / 2 +
-#' subject_random_intercept + independent_error. The random intercept and error
-#' each have variance one, giving conditional exchangeable outcome error
-#' correlation 0.5 in every scenario, even with correlated = FALSE.
-#'
-#' There are ten continuous and ten binary baseline covariates. When correlated
-#' is TRUE, the underlying 20-dimensional normal vector has correlation
-#' 0.5^abs(j-k); binary covariates are obtained by thresholding at zero.
-#' The observed binary correlations need not equal the latent correlations.
-#'
-#' Scenarios 1 and 2 have randomized treatment probability 0.5, with a linear
-#' main effect in scenario 1 and a squared main effect in scenario 2.
-#' Scenarios 3 and 4 use logistic assignment with predictor
-#' z1 - z2 + z11 - z12, and respectively linear and squared main effects.
-#' Scenario 5 uses randomized treatment, a squared main effect, and nonlinear
-#' ITE terms z + 5 * z^2 for z1, z2, z11, and z12, with signs +, -, +, -.
-#' For scenarios 1--4 these moderators enter as z + time * z.
-#' Each ITE also has intercept 0.5 and time slope 0.3.
-#'
-#' These are properties of the data-generating mechanism, not automatic labels
-#' of fitted-model correctness; correctness depends on the fitted basis.
-#' In particular, squared binary covariates equal the original binary covariates.
-#'
-#' @return Data frame with n * length(times) rows sorted by id and time:
-#'   id, time, treatment (-1/1), outcome, true_main, true_ite, propensity,
-#'   z1 through z20, and time_z1 through time_z20. The propensity column,
-#'   not a column named ps, contains the known treated-arm probability.
-#' @seealso [fit_alrd()], [fit_lrd()], [estimate_ps()]
-#' @examples
-#' dat <- simulate_alrd_data(n = 40, scenario = 3, seed = 9)
-#' head(dat[, c("id", "time", "treatment", "outcome", "true_ite", "propensity")])
-#' fit <- fit_lrd(dat, id, time, treatment, outcome,
-#'                covariates = c("time", "z1", "z2"),
-#'                ps = dat$propensity)
-#' head(predict_ite(fit))
-#' @export
+# Legacy research generators and zero-augmentation checks live only in tests.
+# Keep these functions outside the installed package namespace.
 simulate_alrd_data <- function(n = 200, times = 1:5,
                                scenario = 1L,
                                main_effect_size = c("large", "small"),
                                correlated = TRUE,
                                seed = NULL) {
-  scenario <- as.integer(scenario)
-  if (!scenario %in% 1:5) {
+  scalar_integer <- function(x) {
+    is.numeric(x) && is.null(dim(x)) && length(x) == 1L && is.finite(x) &&
+      abs(x) <= .Machine$integer.max && x == trunc(x)
+  }
+  if (!scalar_integer(n) || n < 1) {
+    stop("`n` must be a positive integer.", call. = FALSE)
+  }
+  if (!is.numeric(times) || !is.null(dim(times)) || !length(times) ||
+      any(!is.finite(times)) || anyDuplicated(times)) {
+    stop("Use a nonempty vector of distinct finite numeric `times`.", call. = FALSE)
+  }
+  if (!is.logical(correlated) || !is.null(dim(correlated)) ||
+      length(correlated) != 1L || is.na(correlated)) {
+    stop("`correlated` must be TRUE or FALSE.", call. = FALSE)
+  }
+  if (!is.null(seed) && !scalar_integer(seed)) {
+    stop("`seed` must be a single integer.", call. = FALSE)
+  }
+  if (!scalar_integer(scenario) || !scenario %in% 1:5) {
     stop("`scenario` must be an integer from 1 to 5.", call. = FALSE)
   }
+  scenario <- as.integer(scenario)
   main_effect_size <- match.arg(main_effect_size)
   if (!is.null(seed)) {
     set.seed(seed)
@@ -161,4 +126,27 @@ simulate_alrd_data <- function(n = 200, times = 1:5,
   out <- do.call(rbind, rows)
   rownames(out) <- NULL
   out[order(out$id, out$time), , drop = FALSE]
+}
+
+
+fit_lrd <- function(data, id, time, treatment, outcome, covariates = NULL,
+                    ps = NULL,
+                    covariance = c("independence", "exchangeable", "ar1"),
+                    rho = NULL, estimate_rho = NULL, rho_max_iter = 5L,
+                    rho_tol = 1e-3, weights = NULL,
+                    penalty = c("none", "lasso", "spline", "ridge", "elastic_net"),
+                    refit = NULL, nfolds = 5L,
+                    lambda = NULL, seed = NULL, standardize = TRUE,
+                    main_covariates = covariates, ps_covariates = NULL,
+                    main_penalty = NULL, sigma2 = NULL, S = NULL,
+                    main_method = NULL, ps_method = "logistic",
+                    ps_trim = c(0.01, 0.99), alpha = NULL, foldid = NULL,
+                    lambda_rule = c("min", "1se"), glmnet_thresh = NULL) {
+  if (is.character(covariance)) covariance <- match.arg(covariance)
+  .fit_direct(match.call(), parent.frame(), data, FALSE, covariates, ps,
+              match.arg(penalty), refit, nfolds, lambda, seed, standardize,
+              covariance, rho, estimate_rho, rho_max_iter, rho_tol,
+              weights, main_covariates, ps_covariates, main_penalty, sigma2, S,
+              main_method, ps_method, ps_trim, alpha, foldid, match.arg(lambda_rule),
+              glmnet_thresh)
 }

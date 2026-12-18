@@ -1,285 +1,388 @@
 ---
-title: "ALRD: A practical guide to longitudinal treatment-effect estimation"
+title: "ALRD: Estimating treatment contrasts over follow-up"
+author: "Zhikuan Quan, Steven Michael Rollins, Ana-Maria Iosif, Shuai Chen"
 output:
   rmarkdown::html_vignette:
+    toc: true
+    toc_depth: 2
     mathjax: null
     pandoc_args: ["--mathml"]
 vignette: >
-  %\VignetteIndexEntry{ALRD: A practical guide to longitudinal treatment-effect estimation}
+  %\VignetteIndexEntry{ALRD: Estimating treatment contrasts over follow-up}
   %\VignetteEngine{knitr::rmarkdown}
   %\VignetteEncoding{UTF-8}
 ---
 
-```{r setup, include=FALSE}
-knitr::opts_chunk$set(collapse = TRUE, comment = "#>", fig.width = 6, fig.height = 4)
+```{r setup, include=FALSE, purl=FALSE}
+knitr::opts_chunk$set(collapse = TRUE, comment = "#>", fig.width = 6,
+                      fig.height = 3.25, fig.align = "center", dpi = 120)
+options(width = 68, digits = 4)
 ```
 
-## Purpose and installation
+Would a program improve a person's function score more than usual care?
+Does the answer depend on the starting score or on when we measure the
+outcome? We will estimate the **program minus usual-care difference in
+mean score** at four follow-up visits. This individualized treatment
+effect (ITE) describes people with a given profile. A positive value
+favors the program because a higher score means better function.
 
-ALRD estimates a treated-minus-control conditional mean contrast from continuous
-repeated outcomes. LRD directly models the contrast; ALRD first models a main
-effect and then fits the residualized response. Positive ITE favors treatment
-only when larger outcomes are preferred. The intended design has independent
-subjects and one baseline treatment per subject. This development version does
-not implement treatment switching, survival outcomes, or inferential intervals.
+## 1. Arrange one row per person and visit
 
-With signed baseline treatment $T_i \in \{-1,1\}$, the outcome model is
+Start with the fictional observational study supplied with ALRD.
+The first seven columns are the measurements we would have in a real study.
+See `?alrd_study` for the complete data description and how the study was generated.
 
-$$
-Y_{ij} = m(X_{ij}) + \frac{T_i}{2}\delta(X_{ij}) + \varepsilon_{ij}.
-$$
-
-Here $m(X_{ij})$ is the main effect, $\delta(X_{ij})$ is the full
-treated-minus-control contrast, and $\varepsilon_{ij}$ is the outcome error.
-
-Install the package and dependencies:
-
-```{r installation, eval=FALSE}
-install.packages("/Users/zhikuan_quan/Documents/ALRD",
-                 repos = NULL, type = "source")
-install.packages("glmnet")
+```{r study}
+library(ALRD)
+data("alrd_study", package = "ALRD")
+d <- alrd_study[, c("id", "month", "treatment", "age",
+                    "baseline", "prior", "score")]
+head(d, 4)
 ```
 
-The lasso option requires glmnet. This is not a claim of CRAN availability.
-Use `help(package = "ALRD")`, `?fit_alrd`, and the other function help pages.
+Each of 300 people chose the program (`1`) or usual care (`-1`) once.
+The four rows above belong to one person. Age in years, the starting
+function score (`baseline`) and previous therapy (`prior`, 1 for yes)
+were recorded before assignment. We observe `score` at months 3, 6, 9
+and 12.
 
-## Prepare and check long-format data
+**Using your own data.** Replace the lines that create `d` with an import
+such as `d <- read.csv("visits.csv")`. Substitute your column names in
+the examples. Use a unique ID, a numeric visit time, a continuous outcome
+and the same binary assignment at every visit. You can also code usual care
+as 0 and the program as 1. People may have different schedules. Resolve
+missing inputs and duplicate visits with reference to the original records.
+The fitter checks the columns it uses.
 
-```{r data}
-library("ALRD")
-dat <- simulate_alrd_data(n = 100, scenario = 1, seed = 2026)
-head(dat[, c("id", "time", "treatment", "outcome", "propensity")])
-covs <- c("time", "z1", "z2", "z11", "z12",
-          "time_z1", "time_z2", "time_z11", "time_z12")
-required <- c("id", "time", "treatment", "outcome", covs)
-stopifnot(all(complete.cases(dat[, required])),
-          !anyDuplicated(dat[, c("id", "time")]),
-          all(vapply(split(dat$treatment, dat$id),
-                     function(x) length(unique(x)) == 1L, logical(1))))
-stopifnot(all(vapply(dat[, c("time", "outcome", covs)],
-                     function(x) is.numeric(x) && all(is.finite(x)), logical(1))))
+We want the model intercept to describe month 3 and a starting score of
+50. We also want a one-unit change in time to cover the entire follow-up
+from month 3 to month 12. The following variables make these comparisons
+easy to read from the coefficients.
+
+```{r units}
+d$u <- (d$month - 3) / 9
+d$b <- (d$baseline - 50) / 10
+d$a <- (d$age - 50) / 10
 ```
 
-Treatment is assigned once per subject in this simulator. Numeric -1/1 or 0/1
-coding is recommended. For factor treatment the second level is treated; for
-character treatment the alphabetically second value is treated.
+Thus `u` goes from 0 to 1. A one-unit increase in `b` means ten more
+score points and a one-unit increase in `a` means ten more years of age.
+Choose reference values meaningful for your study and keep them for prediction.
 
-List existing columns in `covariates`; an intercept is added automatically.
-Precompute interactions such as `time_z1 = time * z1`. Both ALRD stages share
-the same basis. This compact example omits other prognostic variables in the
-simulator. The simulator's `correlated` option concerns baseline covariates;
-outcome errors always include a random intercept with conditional correlation 0.5.
+\newpage
 
-## Hold out subjects before fitting
+## 2. Decide how to obtain treatment probabilities
 
-```{r split}
-set.seed(7)
-training_ids <- sample(unique(dat$id), 75)
-train <- dat[dat$id %in% training_ids, ]
-test <- dat[!dat$id %in% training_ids, ]
-stopifnot(length(intersect(train$id, test$id)) == 0L)
+**Randomized study.** Use the protocol probability of receiving the
+program. For equal allocation, skip to step 3 and replace `ps = d$p_program`
+with `ps = 0.5`. For a 2-to-1 allocation favoring the program, use
+`ps = 2/3`. If probabilities vary by stratum, supply each participant's
+design probability at every visit. The observed percentage treated can
+differ from the protocol probability.
+
+**Observational study.** In our example, treatment choice may depend on
+age, starting function and prior therapy. These factors can also predict
+subsequent scores. We use them to estimate each person's probability of
+receiving the program, called the propensity score.
+
+### Estimate one probability per person
+
+The same baseline information appears on every row for a person.
+Keep one row or use your separate baseline file. Counting all visits
+would give people with longer follow-up extra influence on a decision
+made only once.
+
+```{r people}
+people <- d[!duplicated(d$id), c("id", "treatment", "age",
+                                 "baseline", "prior")]
 ```
 
-Keep all visits from each subject together. Fit nuisance models and tune models
-using only training subjects. Reserve the test sample for evaluation.
+There are 129 people in usual care and 171 in the program.
+In `estimate_ps()`, `treatment` identifies the assignment column and
+`covariates` lists the baseline predictors for a logistic regression.
+We inspect the original probabilities within each group before using them.
 
-## Fit LRD and ALRD
-
-```{r fits}
-lrd <- fit_lrd(train, id, time, treatment, outcome, covs, ps = 0.5,
-               covariance = "exchangeable", rho = 0.5)
-alrd <- fit_alrd(train, id, time, treatment, outcome, covs, ps = 0.5,
-                 covariance = "exchangeable", rho = 0.5)
-print(lrd)
-print(alrd)
-head(alrd$coefficients)
+```{r propensity}
+prop <- estimate_ps(
+  data = people, treatment = treatment,
+  covariates = ~ age + baseline + prior
+)
+by_group <- split(prop$raw_scores, people$treatment)
+sapply(by_group, range)
 ```
 
-Supply the known treatment probability explicitly for randomized studies.
-With `ps = NULL`, LRD assumes 0.5, whereas ALRD estimates a logistic model
-from all long-data rows using the outcome covariates.
+The two rows give the minimum and maximum in each group. Both
+ranges lie inside the default limits of 0.01 and 0.99, so the scores
+are unchanged.
+Clipping an extreme probability cannot supply missing comparison subjects.
 
-The coefficients describe the ITE basis. However, `fitted.values` is the
-treatment contribution $T_i\widehat{\delta}(X_{ij})/2$, not the ITE or full outcome.
-For ALRD, the full fitted outcome also includes `main_effect`.
-Obtain contrasts using `predict_ite()`.
+### Match the probabilities back to visits
 
-## Covariance and convergence
+Use the ID to match each visit to a row in `people`. This works even
+when people have different numbers of visits or the rows change order.
 
-```{r covariance}
-matrices <- working_covariance(train, id, time, "ar1", rho = 0.5)
-matrices[[1]]
-stopifnot(all(vapply(matrices, function(v) {
-  min(eigen(v, symmetric = TRUE, only.values = TRUE)$values) > 0
-}, logical(1))))
-estimated <- fit_alrd(train, id, time, treatment, outcome, covs,
-                      ps = 0.5, covariance = "exchangeable")
-estimated$rho_estimation
+```{r map}
+d$p_program <- prop$scores[match(d$id, people$id)]
+head(d[, c("id", "month", "p_program")], 4)
 ```
 
-Matrices have unit diagonal and ascending time order within each subject.
-AR(1) uses actual numeric time differences, not visit positions.
-For visits $j$ and $k$ of subject $i$, its entries are
+Pass the program probability for **both** groups. ALRD takes its complement
+for usual care. Exclude post-treatment variables such as early follow-up
+scores from the assignment model, even if they repeat on every row.
 
-$$
-(V_i)_{jk} = \rho^{|t_{ij}-t_{ik}|}.
-$$
+\newpage
 
-Omitting rho triggers estimation for non-independence models. Supplied rho is
-fixed by default; `estimate_rho = TRUE` instead uses it as a starting value.
-Inspect `converged`: reaching the iteration limit does not issue a warning.
+## 3. Fit the treatment contrast
 
-## Lasso and selected terms
+Choose the two formulas to answer different questions. Which variables
+might change the program's benefit? For `covariates` we use `~ u * b`.
+This allows the difference between groups to vary with time, baseline
+score and their interaction. Which variables help predict function in each
+group? For `main_covariates` we also include age and prior therapy, allowing
+their associations with function to change over time.
+
+The first five arguments identify the data and the four columns that define
+the study. The `time` column gives the actual visit month. The variable
+`u` in the formulas sets the scale for interpreting changes. We supply
+the probabilities from step 2 and initially assume a common correlation
+between any two visits to the same person.
+
+```{r fit}
+fit <- fit_alrd(
+  data = d, id = id, time = month,
+  treatment = treatment, outcome = score,
+  covariates = ~ u * b,
+  main_covariates = ~ u * (a + b + prior),
+  ps = d$p_program,
+  covariance = "exchangeable"
+)
+```
+
+ALRD fits an outcome regression in each group and averages their predictions
+at the same covariate values. It uses residuals from the group each person
+actually received to estimate the working covariance. It holds these
+estimates fixed while fitting the treatment contrast.
+
+### Choose and inspect the working covariance
+
+Use `"exchangeable"` when residual measurements on the same person may
+remain similarly correlated across follow-up. Omitting `rho` estimates
+it from the data. To fix a prespecified correlation, add `rho = 0.5`
+to the call. Inspect the result directly.
+
+```{r rho}
+round(fit$rho, 3)
+fit$rho_estimation$estimated
+fit$rho_estimation$converged
+```
+
+Here the estimated correlation is about 0.66. Both flags are true.
+A fixed value can also have `converged = TRUE`, with `estimated = FALSE`.
+If the data supply no visit pairs or essentially no residual variation,
+the function warns and uses a fallback correlation (0.3 by default).
+Read `fit$rho_estimation$reason` and examine the visits and outcome models.
+There is one first-stage estimate, so increasing an iteration limit will
+not resolve a fallback.
+
+Use `covariance = "independence"` to work without within-person correlation.
+Use `"ar1"` when closer visits should be more strongly correlated. With
+time in months, visits at months 3 and 6 have correlation `rho^3`. If
+`rho` describes one three-month interval, express `time` in those units.
+See `?working_covariance` for custom structures.
+
+\newpage
+
+## 4. Check overlap, weights and covariate balance
+
+### Are both groups represented?
+
+The graph uses the program probabilities supplied to `fit`. At each
+probability, the height of a curve is the fraction of that group with
+a score at or below that value. Look for ranges with few people in
+one group. Estimates for those profiles may rely on very few comparisons.
+
+```{r overlap, fig.height=2.95, fig.alt="Cumulative program probabilities in 129 usual-care and 171 program participants. The program distribution is shifted to the right."}
+plot_overlap(object = fit, xlab = "Probability of receiving the program")
+```
+
+The ranges overlap, but some people in usual care had a high probability
+of choosing the program. Use `alrd_diagnostics()` to inspect the largest
+inverse probability weight in each group.
+
+```{r weights}
+by_arm <- alrd_diagnostics(object = fit)$by_arm
+by_arm[, c("arm", "subjects", "min_received", "max_weight")]
+```
+
+One person's estimated probability of receiving usual care was only
+0.077. Its reciprocal gives a weight of 12.95. Check influential
+observations and the assignment model before interpreting the fit.
+
+### Did weighting bring the groups closer at baseline?
+
+Use `balance_alrd()` to compare pretreatment measurements. It matches
+people by ID in `data` and counts each person once. A standardized mean
+difference (SMD) closer to zero indicates more similar group means.
+
+```{r balance}
+bal <- balance_alrd(object = fit, data = d,
+                    covariates = ~ age + baseline + prior)
+data.frame(variable = bal$covariate,
+           before = round(bal$smd_before, 3),
+           after = round(bal$smd_after, 3))
+```
+
+For prior therapy, the SMD changes from 0.583 to -0.072. The small
+negative value means prior therapy is now slightly less common in the
+weighted program group. If an important difference persists, revisit
+the assignment model. Similar means cannot rule out unmeasured confounding.
+
+\newpage
+
+## 5. Interpret the fit and predict at follow-up visits
+
+Read the coefficients as differences in expected program benefit.
+The intercept applies when both `u` and `b` are zero.
+
+```{r coefficients}
+round(coef(fit), 3)
+```
+
+At a starting score of 50, the estimated program advantage is 2.87 points
+at month 3. It grows by 2.90 points to 5.77 at month 12. At month 3,
+each ten-point increase in the starting score reduces the estimated
+advantage by 3.64 points. The interaction (`ite_u:b`) says that the
+change in benefit from month 3 to 12 is also 1.93 points smaller per
+ten-point increase in starting score.
+
+To attach the estimated ITE to each observed visit, pass the fitted
+`object` to `predict_ite()`. With no `newdata`, the results follow the
+training rows in order.
+
+```{r fitted}
+d$effect <- predict_ite(object = fit, type = "ite")
+head(d[, c("id", "month", "baseline", "effect")], 4)
+```
+
+The effect column gives a fitted difference in means. A person contributes
+an observed outcome under only one treatment, so the actual individual
+difference is unobserved.
+
+### Predict for new profiles
+
+Suppose we want to compare people starting at scores of 40 and 65 on
+the same visit schedule. Give each profile an ID. Recreate `u` and `b`
+exactly as in training. We need only the contrast predictors to estimate
+the visit effects. The ID and month also let us summarize and plot them.
+
+```{r profiles}
+grid <- expand.grid(month = c(3, 6, 9, 12),
+                    id = c("Baseline 40", "Baseline 65"))
+grid$baseline <- ifelse(grid$id == "Baseline 40", 40, 65)
+grid$b <- (grid$baseline - 50) / 10
+grid$u <- (grid$month - 3) / 9
+grid$effect <- predict_ite(object = fit, newdata = grid, type = "ite")
+grid[, c("id", "month", "effect")]
+```
+
+At month 12, the estimated difference is 11.35 points for the first
+profile and -2.58 points for the second. The negative value favors
+usual care on this outcome scale. Use profiles supported by the data
+in both groups.
+
+\newpage
+
+### Compare trajectories and visit averages
+
+A final-visit comparison can hide when a benefit emerged. Plot the
+visit predictions together, then use `type = "average"` to give every
+scheduled visit equal weight within each profile.
+
+```{r curves, fig.alt="Program minus usual-care differences rise from 6.52 to 11.35 for baseline 40 and stay near minus 2.59 for baseline 65."}
+plot_ite(object = fit, newdata = grid, xlab = "Month",
+         ylab = "Program minus usual care (points)",
+         main = "Program benefit by starting score")
+```
+
+```{r averages}
+round(predict_ite(object = fit, newdata = grid, type = "average"), 2)
+```
+
+The average advantages across the four visits are 8.93 and -2.59 points.
+A comparison of averages is easiest to interpret on the same schedule.
+If someone missed visits, an average over their observed rows answers a
+different question. Predicting on a common grid does not correct bias
+from informative dropout.
+
+## 6. Adapt the analysis to your study
+
+Choose baseline confounders from what was known at assignment. Choose
+candidate effect modifiers and the prediction schedule from your
+scientific question. You can have ALRD estimate the scores internally
+by replacing `ps = d$p_program` with
+`ps_covariates = ~ age + baseline + prior`. This also lets the package
+re-estimate the assignment model within training folds when tuning.
+
+A causal interpretation requires well-defined treatments, consistency,
+no interference, sufficient overlap and no unmeasured confounding given
+the adjustment variables. The fitted curves are point estimates. They
+do not quantify uncertainty or justify changing treatments at each visit.
+For a prespecified small contrast, the model in step 3 may be all you need.
+
+\newpage
+
+## Optional. Select among many effect modifiers with LASSO
+
+Suppose age and prior therapy could also modify the program's effect.
+We can let LASSO shrink less predictive contrast coefficients to zero.
+This example uses the optional `glmnet` package. Install it first with
+`install.packages("glmnet")` if necessary.
+
+Keep the same centering when adding candidate interactions. Changing the
+reference values can change which terms LASSO selects. We keep ordinary linear models for the outcomes
+with `main_method = "lm"` so the selection applies only to the contrast.
+The assignment model still includes all three baseline variables,
+regardless of which modifiers LASSO retains. In a randomized trial, replace
+`ps_covariates` with the protocol probability in `ps` here too.
 
 ```{r lasso}
 if (requireNamespace("glmnet", quietly = TRUE)) {
-  sparse <- fit_alrd(train, id, time, treatment, outcome, covs, ps = 0.5,
-                     penalty = "lasso", refit = TRUE, nfolds = 3, seed = 7,
-                     covariance = "exchangeable", rho = 0.5)
-  print(sparse)
+  sparse <- fit_alrd(
+    data = d, id = id, time = month,
+    treatment = treatment, outcome = score,
+    covariates = ~ u * (a + b + prior),
+    main_covariates = ~ u * (a + b + prior),
+    main_method = "lm",
+    ps_covariates = ~ age + baseline + prior,
+    covariance = "exchangeable",
+    penalty = "lasso", nfolds = 5, seed = 123,
+    lambda_rule = "1se", refit = FALSE
+  )
+  print(sparse$lambda)
   print(sparse$selected_terms)
-  print(c(lambda_min = sparse$lambda, lambda_1se = sparse$lambda_1se))
+  print(round(coef(sparse), 3))
 }
 ```
 
-Both stages use lasso and select their own `lambda.min`. Only the ITE stage
-is refitted without penalty. `lambda_1se` is stored but not used for selection.
-Selected terms are design columns, including possibly the intercept and factor
-contrasts, not necessarily distinct clinical variables.
+Five-fold cross-validation keeps each person's visits together. The seed
+makes the split reproducible. The `"1se"` rule selects the largest penalty
+whose average loss is within one standard error of the minimum. Use
+`"min"` to select the penalty with the lowest average loss.
 
-Subject folds keep repeated rows together inside each glmnet call. However,
-main-effect residualization, internally estimated propensity scores, and
-working correlation use the full fitting sample before ITE-stage validation.
-Consequently, this CV curve does not validate the entire procedure. Use external
-test subjects and plan full-pipeline subject resampling before publication.
+In this run, LASSO retains time, baseline score and their interaction,
+plus the intercept. Age and prior therapy have zero contrast coefficients.
+Selection alone cannot establish that a modifier has no effect.
+With `refit = FALSE`, `coef(sparse)` reports the shrunken values used
+for prediction. For example, the intercept is about 3.91 points at
+month 3 and a starting score of 50. Setting `refit = TRUE` instead
+re-estimates the selected coefficients without the penalty.
 
-## Predictions and evaluation
+**Evaluating performance.** Internal cross-validation chooses a penalty.
+It does not independently validate the entire two-stage procedure.
+For a separate assessment, hold out people before fitting or use
+`?validate_alrd` for an outer subject-level split. Supply baseline
+predictors for score estimation inside the split, or the known trial
+probabilities.
 
-```{r evaluation}
-prediction <- predict_ite(alrd, test)
-stopifnot(length(prediction) == nrow(test), all(is.finite(prediction)))
-subject_mse <- tapply((prediction - test$true_ite)^2, test$id, mean)
-subject_agreement <- tapply((prediction > 0) == (test$true_ite > 0), test$id, mean)
-data.frame(metric = c("Mean subject trajectory MSE", "Mean subject sign agreement"),
-            value = c(mean(subject_mse), mean(subject_agreement)))
-```
-
-These explicitly defined demonstration metrics do not replace the definitions
-in the existing simulation scripts. True ITE is known only in simulation.
-This single split is a usage example, not evidence of superiority or validated
-subgroup effects. Real-data evaluation requires an appropriate observable
-policy-value or subgroup-effect estimator.
-
-Predict one fixed covariate profile over time, recomputing all interactions:
-
-```{r trajectory}
-profile <- test[rep(1, 5), covs, drop = FALSE]
-profile$time <- 1:5
-for (nm in c("z1", "z2", "z11", "z12")) {
-  profile[[paste0("time_", nm)]] <- profile$time * profile[[nm]]
-}
-trajectory <- predict_ite(alrd, profile)
-plot(profile$time, trajectory, type = "b", xlab = "Time",
-     ylab = "Estimated treated-minus-control contrast")
-abline(h = 0, lty = 2, col = "grey50")
-```
-
-A time-dependent contrast under baseline treatment does not establish that
-switching treatment at a particular visit would improve outcomes.
-
-## Observational baseline assignment
-
-Fit the propensity model on one row per subject with pre-treatment confounders
-and map scores to visits. For an external evaluation, fit this model on training
-subjects only and predict for held-out subjects.
-
-```{r observational}
-obs <- simulate_alrd_data(n = 100, scenario = 3, seed = 15)
-baseline <- obs[!duplicated(obs$id), ]
-ps_fit <- estimate_ps(baseline, treatment, c("z1", "z2", "z11", "z12"))
-ps_rows <- ps_fit$scores[match(obs$id, baseline$id)]
-stopifnot(length(ps_rows) == nrow(obs), all(ps_rows > 0 & ps_rows < 1))
-tapply(ps_fit$scores, baseline$treatment, range)
-obs_fit <- fit_alrd(obs, id, time, treatment, outcome, covs, ps = ps_rows,
-                    covariance = "exchangeable", rho = 0.5)
-head(predict_ite(obs_fit))
-```
-
-This last example demonstrates fitting only. Clipping does not establish
-overlap; inspect unclipped probabilities and covariate balance before analysis.
-Do not include post-treatment variables in a baseline assignment model.
-
-## Data dictionary and function selection
-
-Use one row per subject and visit. Column names are configurable in fitting
-calls; the names below are those used by the running example.
-
-| Field | Meaning | Requirement |
-|---|---|---|
-| `id` | Independent subject identifier | Nonmissing; repeats across that subject's visits. |
-| `time` | Measurement time | Finite numeric values; distinct within subject for AR(1). Units determine rho interpretation. |
-| `treatment` | Baseline treatment arm | Constant within subject; prefer numeric -1/1 or 0/1. |
-| `outcome` | Observed repeated response | Complete, finite, continuous numeric values. |
-| Covariate columns | Prognostic/moderator basis | Complete values; construct interactions before fitting. |
-| Supplied `ps` | Probability of the treated arm | Scalar or one value per data row; strictly between 0 and 1. |
-| Supplied `weights` | Additional analysis weights | Use positive values constant within subject for the documented loss. |
-
-The simulator's `true_main`, `true_ite`, and `propensity` are known generating
-quantities. Do not use truth columns as predictors in a performance comparison.
-Numeric covariate columns are the most reliable current prediction interface;
-factor encoding needs particular care as described in `?predict_ite`.
-
-| Goal | Function | Main result |
-|---|---|---|
-| Create a reproducible example | `simulate_alrd_data()` | Long-format data with known generating quantities. |
-| Estimate baseline assignment | `estimate_ps()` | Logistic model and clipped treated-arm scores. |
-| Inspect within-subject correlation | `working_covariance()` | Named list of correlation matrices. |
-| Fit direct learning without augmentation | `fit_lrd()` | Unpenalized `lrd_fit` object. |
-| Fit augmented learning, optionally sparse | `fit_alrd()` | `alrd_fit` with both stage results. |
-| Obtain contrasts for a new covariate profile | `predict_ite()` | Numeric treated-minus-control contrasts. |
-
-## Fitted-object reference
-
-Both fitting functions accept bare column names or strings for the data-role
-arguments. For programmatic calls, strings make the mapping explicit.
-`covariates` is always a character vector of existing column names.
-
-| Component | Interpretation |
-|---|---|
-| `coefficients` | ITE coefficients; names have an `ite_` prefix. ALRD lasso coefficients may be post-selection refitted. |
-| `fitted.values` | Treatment contribution $T_i\widehat{\delta}(X_{ij})/2$, not the full ITE. |
-| `residuals` | Outcome minus the fitted contribution; ALRD also subtracts the main effect. |
-| `main_effect`, `main_model` | ALRD-only first-stage predictions and fitted model. |
-| `propensity_scores` | Probabilities of the treated arm in input-row order. |
-| `propensity_for_received` | Treated probability for treated subjects, its complement for controls. |
-| `rho_estimation` | List with `estimated`, `history`, `converged`, `iterations`, and `tolerance`. |
-| `selected_terms` | ALRD's ITE design-column names; all columns for unpenalized fits. |
-| `lambda`, `lambda_1se` | Lasso-only tuning summaries. The fit uses lambda.min. |
-| `lasso_coefficients`, `refit_model` | Lasso-only penalized coefficients and optional unpenalized refit. |
-| `cv_model` | Lasso-only ITE-stage cv.glmnet object; first-stage tuning is in `main_model`. |
-
-`print(fit)` reports the fit configuration. There are currently no dedicated
-`summary()`, `confint()`, or model `plot()` methods; use documented components
-and `predict_ite()` rather than interpreting a generic list summary as inference.
-
-## Current limitations
-
-| Issue | Action for this version |
-|---|---|
-| Missing fitting values | Fitting rejects them; justify a missing-data strategy first. |
-| Missing prediction values | Rows may be silently dropped; check completeness and output length. |
-| Reordered or novel factor levels | Use a consistently prepared numeric basis until factor encoding is fixed. |
-| Collinear columns | NA coefficients may propagate to all predictions; check model-matrix rank. |
-| Zero weights | Residual length can disagree with metadata; avoid until fixed. |
-| Within-subject varying weights | Their loss differs from scalar subject weighting; use positive subject-constant weights. |
-| Invalid covariance | Out-of-range exchangeable rho and duplicate AR(1) times are now rejected explicitly. |
-| Fractional times | Use nonnegative rho for AR(1); negative rho with fractional gaps is rejected. |
-| Two folds | Use at least three subjects and three folds. |
-| Inference | Dedicated standard errors, intervals, and subgroup validation are absent. |
-
-For troubleshooting retain the call, data dimensions, treatment coding,
-propensity range, visit times, and convergence history.
-
-```{r session}
-sessionInfo()
-```
+*Examples run with R `r getRversion()` and ALRD `r packageVersion("ALRD")`.
+See `?fit_alrd` and `?predict_ite` for all options.*
