@@ -1,13 +1,11 @@
-#' Fit augmented longitudinal residual difference learning
+#' Fit augmented longitudinal robust direct learning
 #'
-#' Estimate a continuous longitudinal treatment contrast in two stages:
-#' fit a main-effect model, then regress the residualized outcome on the
-#' signed treatment multiplied by a covariate basis divided by two.
+#' Fit separate treatment-specific marginal mean trajectories, then estimate
+#' a treated-minus-control contrast with the first-stage estimates held fixed.
 #'
-#' @param data Data frame with one row per subject and visit. Use complete,
-#'   finite outcomes and covariates, unique subject-time pairs, and a baseline
-#'   treatment that is constant within subject. These requirements are not all
-#'   enforced by the current implementation.
+#' @param data Long data frame with one row per subject and visit. Use complete
+#'   data, finite numeric outcomes, unique subject-time pairs,
+#'   and one baseline treatment per subject. Both arms must be represented.
 #' @param id Subject identifier, as a bare column name or a single string.
 #' @param time Numeric measurement-time column, as a bare name or string.
 #'   For AR(1), the numeric time difference determines the correlation.
@@ -16,362 +14,257 @@
 #'   level is treated; for character values the alphabetically second value is
 #'   treated. Explicit numeric coding is recommended.
 #' @param outcome Continuous numeric outcome column, as a bare name or string.
-#' @param covariates Character vector of existing column names, with at least
-#'   one entry. An intercept is added. The same basis is used for both stages.
-#'   Construct interactions or nonlinear basis columns before fitting.
-#' @param ps Probability of the treated arm, either a scalar or a numeric
-#'   vector in input-row order, strictly between zero and one. For baseline
-#'   assignment repeat the subject-level probability across visits.
-#'   NULL estimates scores from all rows and all covariates via [estimate_ps()].
-#'   For a randomized study supply its known assignment probability explicitly.
-#' @param penalty "none" (default) or "lasso". Lasso is applied to both stages
-#'   and requires the suggested package glmnet.
-#' @param refit Logical; for lasso, refit selected ITE columns without penalty.
-#'   The main-effect stage is not refitted. Ignored for unpenalized fitting.
-#' @param nfolds Requested number of subject-level folds; default five.
-#'   Use at least three subjects and three folds. The implementation caps the
-#'   number at the observed subject count; two folds fail in cv.glmnet().
-#' @param lambda Optional lambda sequence passed separately to each stage's
-#'   cv.glmnet() call. Each stage selects its own lambda.min; this is not a
-#'   fixed-lambda argument.
-#' @param seed Optional seed for subject-fold assignment. The fold helper
-#'   restores the caller's random-number state.
-#' @param standardize Logical passed to glmnet for the transformed design.
-#'   Defaults to TRUE. Ignored for unpenalized fitting.
-#' @param covariance "independence" (default), "exchangeable", or "ar1".
-#'   See [working_covariance()] for mathematical definitions and restrictions.
-#' @param rho Optional correlation parameter. Supplying rho fixes it by
-#'   default; with estimate_rho = TRUE it is instead the starting value.
-#'   If omitted, the initial value is zero for independence and 0.3 otherwise.
-#' @param estimate_rho Logical. Default: update rho only when rho is omitted
-#'   and covariance is not independence. Independence always disables updating.
-#' @param rho_max_iter Maximum number of correlation updates, default five.
-#' @param rho_tol Positive tolerance for the absolute change in rho.
-#' @param weights Optional numeric vector in input-row order, multiplied by
-#'   inverse received-treatment probabilities. Although zeros and within-subject
-#'   variation are accepted, their handling has unresolved limitations; use
-#'   strictly positive weights constant within subject for the documented loss.
+#' @param covariates ITE column names or an explicit one-sided formula such as
+#'   `~ time * (z1 + z2)`. NULL gives an intercept-only contrast. Keep the
+#'   intercept. Do not include ID, assignment, outcome, offsets or a dot.
+#'   Factors, interactions, simple arithmetic and top-level `scale()`, `poly()`,
+#'   `splines::ns()` and `splines::bs()` terms are supported. Precompute
+#'   unsupported transformations using prespecified parameters.
+#' @param ps Known or externally estimated treatment probability, strictly
+#'   between 0 and 1. Supply a scalar, a vector named by subject ID, or one
+#'   value per row constant within subject. Supply the allocation probability
+#'   for a trial. NULL estimates scores from the baseline predictors.
+#' @param penalty ITE regularization. Choose "none" for least squares,
+#'   "ridge" for L2 shrinkage, "lasso" for L1 selection, "elastic_net" for a
+#'   mixture or "spline" for a specified roughness penalty. Lasso and
+#'   elastic net use the optional glmnet package.
+#' @param refit Refit the selected lasso or elastic-net columns by unpenalized
+#'   least squares using the same nuisance estimates. NULL defaults to TRUE
+#'   for lasso and FALSE otherwise.
+#' @param nfolds Number of subject folds (at least two), capped at the
+#'   number of subjects. Each training split must contain both arms. Tuning
+#'   arm lasso models requires two or more subjects per arm in that split.
+#' @param lambda ITE penalty on the per-subject loss scale. A scalar fixes
+#'   the value. A grid of nonnegative values requests cross-validation.
+#'   NULL uses an automatic path except for "spline", which requires a value or grid.
+#' @param seed Optional seed for fold assignment, preserving the caller's RNG.
+#' @param standardize Scale slopes by training standard deviations for ridge,
+#'   lasso and elastic net. Returned coefficients use the original scale.
+#' @param covariance "independence", "exchangeable" or "ar1". Alternatively,
+#'   supply a fixed positive-definite covariance matrix for a common visit
+#'   count, a list named by subject ID, or a function taking sorted visit
+#'   times and returning a matrix. Blocks use increasing time order and
+#'   include the variance. Omit `rho` and `sigma2` with custom blocks.
+#'   See [working_covariance()], [random_slope_covariance()] and [covariance_blocks()].
+#' @param rho Supplied working correlation, fixed by default. When estimating
+#'   correlation, this is a fallback if no residual pairs or usable residual
+#'   variation are available. The fallback and fixed default are 0.3 for
+#'   correlated structures. Independence always uses zero.
+#' @param estimate_rho Estimate a common correlation once in stage one.
+#'   Defaults to TRUE for correlated structures when `rho` is omitted.
+#' @param rho_max_iter,rho_tol Legacy arguments retained for compatibility.
+#'   There is no iterative correlation update.
+#' @param weights Optional positive finite subject weights. Supply a scalar,
+#'   a vector named by subject ID or one value per input row constant within
+#'   subject. Weights multiply the ITE loss only.
+#' @param main_covariates Column names or one-sided formula for both arm
+#'   regressions. Defaults to `covariates`. Use NULL for intercept-only means.
+#' @param ps_covariates Baseline column names or one-sided formula. Predictors
+#'   must be constant within subject. By default, invariant source columns in
+#'   the ITE model, excluding time, enter additively. Specify baseline confounders
+#'   explicitly. Use character(0) for an intercept only. Omit when supplying `ps`.
+#' @param main_penalty Legacy "none" or "lasso" setting. Omit with `main_method`.
+#' @param main_method Arm-specific "lm", "lasso", "random_intercept" (REML
+#'   via nlme), [gam_learner()] or a function of `x, y, id, time, newx` returning numeric mean
+#'   predictions. Defaults to lasso for a lasso contrast and lm otherwise.
+#' @param ps_method "logistic", [ridge_ps()] or a function of `x, y, newx` returning treated
+#'   probabilities between zero and one inclusive for one row per subject. Use only when estimating scores.
+#' @param ps_trim Lower and upper clipping limits strictly inside (0, 1) for
+#'   internally fitted scores. Supplied probabilities are unchanged.
+#' @param alpha L1 fraction for elastic net, strictly between zero and one.
+#'   Defaults to 0.5. Use the named penalties for pure ridge and lasso.
+#' @param foldid Optional consecutive fold numbers starting at one, named by
+#'   subject ID or repeated across visits. Overrides `nfolds` for ITE tuning
+#'   only. Each training set must contain both arms. See [make_subject_folds()].
+#' @param lambda_rule Choose the minimum validation loss ("min") or the
+#'   largest penalty within one standard error of that minimum ("1se").
+#' @param glmnet_thresh Optional positive convergence threshold below 1
+#'   for glmnet coordinate descent in the contrast and any arm lasso models.
+#'   NULL uses 1e-10 for lasso and 1e-13 for elastic net. A smaller value
+#'   may improve numerical accuracy at considerable computational cost.
+#'   This is a relative convergence criterion, not a bound on coefficient error.
+#'   It does not change the statistical penalty. Omit for other solvers.
+#' @param sigma2 Optional common positive working variance. When estimating
+#'   correlation, the default is the pooled mean squared observed-arm residual.
+#'   A fixed correlation, independence or negligible residual variance defaults
+#'   to unit variance. Supply both `rho` and `sigma2` to reuse a fitted covariance.
+#' @param S For "spline", a symmetric positive semidefinite roughness matrix
+#'   in ITE model-matrix order, with zero first row and column for the intercept.
 #'
 #' @details
-#' With signed treatment \eqn{T_i \in \{-1,1\}}{T_i in {-1, 1}}, the model is
-#' \deqn{Y_{ij} = m(X_{ij}) + \frac{T_i}{2}\delta(X_{ij}) + \varepsilon_{ij}.}{Y_ij = m(X_ij) + T_i * delta(X_ij) / 2 + error_ij.}
-#' Here \eqn{\delta(X_{ij})}{delta(X_ij)} is the treated-minus-control contrast.
-#' Both stages use an intercept-containing model matrix. A subject block is
-#' whitened with `C = chol(solve(V))`, so \eqn{C^{\mathsf{T}}C = V^{-1}}{C' C = V^(-1)}; square-root row weights are applied
-#' after whitening. The scalar subject-weighted loss is recovered when weights
-#' are constant within subject. Arbitrary row weights instead give a quadratic
-#' form \eqn{C^{\mathsf{T}} W C}{C' W C} and require a separate statistical specification.
+#' The first stage estimates the main effect by averaging arm-specific means
+#' at the same covariate values (Quan, Iosif and Chen, 2026). The augmentation is
+#' \eqn{\widehat m=(\widehat\mu_1+\widehat\mu_{-1})/2}{m = (mu1 + mu_minus1) / 2}.
+#' Arm fits omit propensity weights. Linear and lasso arm regressions use
+#' working independence. Random-intercept fits use only fixed effects for
+#' the marginal means, retaining between-subject variation in residuals.
+#' The residuals for covariance estimation are
+#' \eqn{e_i=Y_i-\widehat\mu_{T_i}(X_i)}{e_i = Y_i - mu_received(X_i)}.
+#' Pooling these residuals gives the common variance and standardized
+#' within-subject pair products. Exchangeable correlation uses their mean.
+#' AR(1) fits the correlation to those products by elapsed time. Estimated
+#' correlations are restricted to the interval from -0.95 to 0.95 and to valid values for the
+#' visit schedules. Built-in working matrices have the form
+#' \eqn{\widehat V_i=\widehat\sigma^2 R_i}{V_i = sigma2 * R_i}.
 #'
-#' Lasso leaves basis columns whose names contain "Intercept" unpenalized
-#' and selects lambda.min. The saved lambda_1se is informational, not the
-#' selected tuning rule. Selected terms refer to design columns, which may
-#' include an intercept or individual factor contrasts.
+#' Stage two uses the signed treatment, the ITE basis \eqn{D_i}{D_i}, and
+#' \eqn{r_i=Y_i-g_i-T_iD_i\beta/2}{r_i = Y_i - g_i - T_i * D_i * beta / 2}.
+#' ALRD takes \eqn{g_i=\widehat m(X_i)}{g_i = estimated main effect}. With
+#' \eqn{a_i}{a_i} the optional subject weight, the empirical loss is
+#' \deqn{L_n(\beta)=\frac{1}{n}\sum_i
+#' \frac{a_i r_i^\top \widehat V_i^{-1}r_i}{\widehat\pi_{T_i,i}}.}{
+#' L_n = sum_i a_i * r_i' * solve(V_i) * r_i / pi_received_i / n.}
+#' Each subject contributes the full quadratic form. The normalization
+#' counts subjects. Ridge, lasso and elastic net add
+#' \eqn{\lambda[\alpha\sum_j |b_j| + (1-\alpha)\sum_j b_j^2/2]}{lambda * (alpha * sum(abs(b)) + (1 - alpha) * sum(b^2) / 2)}
+#' for slope coefficients on the chosen scale. Ridge uses zero L1 fraction
+#' and lasso uses one.
+#' The spline penalty is \eqn{\lambda\beta^\top S\beta}{lambda * beta' * S * beta}.
+#' The unpenalized intercept is the transformed signed treatment column.
+#' A rank-deficient least-squares fit sets aliased coefficients to zero.
+#' Predictions outside the row space of a rank-deficient least-squares design
+#' are rejected. Inspect ranks for the planned designs with [check_alrd_data()].
 #'
-#' @section Validation limits:
-#' Subject-fold assignment keeps repeated observations together within each
-#' cv.glmnet() call. However, main-effect residualization, any internally
-#' estimated propensities, and working correlation use the full fitting sample
-#' before ITE-stage validation. This is not full-pipeline out-of-sample validation.
-#' Use a separate subject-level test sample for performance assessment.
-#' There are no dedicated interval or subgroup-validation methods.
+#' @section Custom learners:
+#' The package calls each learner with named arguments. Training design
+#' matrices `x` and prediction matrices `newx` include the intercept. Each
+#' learner must return a finite numeric vector in `newx` order, one value
+#' per row. Use only training data to learn transformations and parameters.
+#' The main learner receives the outcome, subject ID and time for one arm
+#' and predicts all visits. The propensity learner receives a zero-one
+#' treatment indicator and predicts all subjects. Covariance functions
+#' should depend only on visit times and prespecified parameters.
 #'
-#' Zero observation weights can shorten residual vectors without updating
-#' stored row metadata. Rank deficiency can yield NA coefficients.
-#' Factor levels and contrasts are not fully preserved for new-data prediction.
-#' Inspect rho_estimation$converged: nonconvergence does not issue a warning.
+#' @section Tuning:
+#' Each validation split learns formula transformations, the internal
+#' propensity model, arm fits and estimated covariance from training subjects.
+#' Those estimates stay fixed over all candidate penalties. External scores,
+#' precomputed predictors and custom covariance blocks are treated as fixed.
+#' Avoid estimating them on validation outcomes. Automatic paths compare
+#' relative penalties defined within each training sample. The final fit
+#' uses the corresponding full-sample penalty. Arm lasso models share a
+#' penalty selected by inner subject folds using squared outcome errors.
+#' Validation scores the penalized contrast before any optional refit.
 #'
-#' @return An alrd_fit list. Important components are:
+#' @return An `alrd_fit` list with components including
 #'   \describe{
-#'     \item{coefficients}{Named ITE-basis coefficients, with an ite_ prefix;
-#'       after refitting if requested.}
-#'     \item{fitted.values}{Fitted treatment contribution \eqn{T_i\widehat{\delta}(X_{ij})/2}{T_i * estimated ITE / 2} to the
-#'       residualized response, not the full fitted outcome or the ITE itself.}
-#'     \item{residuals}{Outcome minus main effect and treatment contribution.}
-#'     \item{main_model, main_effect}{First-stage fit and predictions.}
-#'     \item{ps_model}{Result of estimate_ps(), or NULL for supplied scores.}
-#'     \item{propensity_scores, propensity_for_received}{Treated-arm scores
-#'       and received-arm probabilities.}
-#'     \item{rho, covariance, rho_estimation}{Working correlation and structure;
-#'       estimation flag, history, convergence, iterations, and tolerance.}
-#'     \item{selected_terms, selected_covariates}{Selected design-column names,
-#'       with or without the ite_ prefix. All columns for unpenalized fitting.}
-#'     \item{lambda, lambda_1se, cv_model}{Lasso-only tuning results for the
-#'       ITE stage. Main-stage results are in main_model.}
-#'     \item{lasso_coefficients, refit_model, refit}{Lasso-only penalized
-#'       coefficients, optional refit, and refit flag.}
-#'     \item{model_frame, basis_terms, basis_formula}{Training data and basis
-#'       information used for prediction.}
+#'     \item{\code{coefficients}, \code{fitted.values}, \code{residuals}}{ITE coefficients, fitted
+#'       treatment contribution and response minus augmentation and contribution.}
+#'     \item{\code{main_model}, \code{main_effect}}{Arm fits (`treated`, `control`), their
+#'       average coefficients when available, both mean predictions (`mu1`, `mu_minus1`),
+#'       observed-arm residuals and optional main lambda in `main_model`.
+#'       The separate `main_effect` vector is the augmentation used.}
+#'     \item{\code{ps_model}, \code{propensity_scores}, \code{propensity_for_received}}{Subject-level
+#'       [estimate_ps()] fit or NULL, and row-aligned treated and received
+#'       probabilities.}
+#'     \item{\code{covariance}, \code{rho}, \code{sigma2}, \code{rho_estimation}}{Working structure,
+#'       correlation, variance and first-stage diagnostics. Inspect
+#'       `rho_estimation$estimated` and `rho_estimation$converged` together.
+#'       A fixed correlation needs no estimation. A fallback issues a warning,
+#'       sets `converged` to FALSE and records `reason`. The number of
+#'       correlation updates is zero or one.}
+#'     \item{\code{subject_loss}, \code{empirical_loss}}{Named subject losses and their
+#'       average at the final coefficients, excluding the penalty.}
+#'     \item{\code{selected_terms}, \code{selected_covariates}}{ITE design names with and
+#'       without the ite_ prefix. The intercept is always included.}
+#'     \item{\code{lambda}, \code{lambda_1se}, \code{cv_model}}{Selected penalty, one-standard-error
+#'       alternative and validation results (row fold IDs, fold rho and sigma2,
+#'       fold-specific penalties, held-out subject losses, mean losses and
+#'       standard errors). Inspect `cv_model$rho_fallback` for folds
+#'       that used a fallback. A fixed penalty skips ITE tuning.}
+#'     \item{\code{glmnet_thresh}}{Thresholds for any arm or contrast coordinate
+#'       descent solvers. NULL for other solvers.}
+#'     \item{\code{penalized_coefficients}, \code{refit_model}}{Coefficients before any
+#'       optional unpenalized refit. Lasso also retains `lasso_coefficients`.}
+#'     \item{\code{treatment_levels}}{Original control and treated values, in that order.}
+#'     \item{\code{model_frame}, \code{basis_terms}, \code{basis_formula}}{Training and prediction
+#'       metadata. Use [predict_ite()] for full contrasts.}
 #'   }
-#' @seealso [fit_lrd()], [predict_ite()], [estimate_ps()], [working_covariance()]
+#' @references Quan Z, Iosif A-M, Chen S (2026).
+#'   Doubly Robust Estimation of Individualized Treatment Effects in
+#'   Longitudinal Data. Manuscript, University of California, Davis.
+#' @seealso [predict_ite()], [estimate_ps()], [alrd_diagnostics()],
+#'   [working_covariance()], [make_subject_folds()], [compare_alrd()], [recommend_treatment()], [balance_alrd()]
 #' @examples
-#' dat <- simulate_alrd_data(n = 60, seed = 4)
-#' covs <- c("time", "z1", "z2", "time_z1", "time_z2")
-#' fit <- fit_alrd(dat, id, time, treatment, outcome, covs,
-#'                 ps = 0.5, covariance = "exchangeable", rho = 0.5)
-#' print(fit)
-#' head(predict_ite(fit))
-#' fit$rho_estimation
+#' data("alrd_study", package = "ALRD")
+#' d <- transform(alrd_study, u = (month - 3) / 9,
+#'                a = (age - 50) / 10, b = (baseline - 50) / 10)
+#' fit <- fit_alrd(
+#'   data = d, id = id, time = month,
+#'   treatment = treatment, outcome = score, covariates = ~ u * b,
+#'   main_covariates = ~ u * (a + b + prior),
+#'   ps_covariates = ~ age + baseline + prior,
+#'   covariance = "exchangeable"
+#' )
+#' coef(fit)
+#' fit$rho_estimation$converged
+#' head(predict_ite(object = fit))
 #' if (requireNamespace("glmnet", quietly = TRUE)) {
-#'   sparse <- fit_alrd(dat, id, time, treatment, outcome, covs,
-#'                     ps = 0.5, penalty = "lasso", nfolds = 3, seed = 4)
-#'   sparse$selected_terms
+#'   sparse <- fit_alrd(
+#'     data = d, id = id, time = month,
+#'     treatment = treatment, outcome = score,
+#'     covariates = ~ u * (a + b + prior),
+#'     main_covariates = ~ u * (a + b + prior),
+#'     ps_covariates = ~ age + baseline + prior, covariance = "exchangeable",
+#'     main_method = "lm", penalty = "lasso", lambda_rule = "1se",
+#'     refit = FALSE, nfolds = 5, seed = 123
+#'   )
+#'   print(sparse$selected_terms)
+#'   print(round(coef(sparse), 3))
 #' }
 #' @export
 fit_alrd <- function(data, id, time, treatment, outcome, covariates,
                      ps = NULL,
-                     penalty = c("none", "lasso"),
-                     refit = TRUE,
+                     penalty = c("none", "lasso", "spline", "ridge", "elastic_net"),
+                     refit = NULL,
                      nfolds = 5L,
                      lambda = NULL,
                      seed = NULL,
                      standardize = TRUE,
                      covariance = c("independence", "exchangeable", "ar1"),
                      rho = NULL, estimate_rho = NULL, rho_max_iter = 5L,
-                     rho_tol = 1e-3, weights = NULL) {
-  # Resolve the user-facing column specifications once. Public functions accept
-  # both bare column names and character strings so examples can be written in
-  # either base-R or package-style notation.
-  id_expr <- substitute(id)
-  time_expr <- substitute(time)
-  treatment_expr <- substitute(treatment)
-  outcome_expr <- substitute(outcome)
-  id_name <- .column_name(id_expr, data, "id", .column_value(id_expr, parent.frame()))
-  time_name <- .column_name(time_expr, data, "time", .column_value(time_expr, parent.frame()))
-  treatment_name <- .column_name(
-    treatment_expr,
-    data,
-    "treatment",
-    .column_value(treatment_expr, parent.frame())
-  )
-  outcome_name <- .column_name(
-    outcome_expr,
-    data,
-    "outcome",
-    .column_value(outcome_expr, parent.frame())
-  )
-  covariates <- .check_covariates(covariates, data)
-  covariance <- match.arg(covariance)
-  penalty <- match.arg(penalty)
-  rho_ctl <- .rho_control(covariance, rho, estimate_rho, rho_max_iter, rho_tol)
-
-  if (length(covariates) == 0L) {
-    stop("`covariates` must contain at least one column for ALRD.", call. = FALSE)
-  }
-
-  cols <- unique(c(id_name, time_name, treatment_name, outcome_name, covariates))
-  .validate_complete_data(data, cols)
-
-  # The manuscript uses T in {-1, 1}. Users may supply treatment as 0/1, but the
-  # learning objective is always formed on the signed treatment scale.
-  treatment_signed <- .signed_treatment(data[[treatment_name]])
-
-  if (is.null(ps)) {
-    # Observational-data workflow: estimate pi_1(Z) when it is not supplied.
-    # For randomized studies, users can pass ps = 0.5 to use the known design.
-    ps_fit <- estimate_ps(data, treatment = treatment_name, covariates = covariates)
-    ps <- ps_fit$scores
-  } else {
-    ps_fit <- NULL
-    ps <- .check_propensity(ps, treatment_signed, nrow(data))
-  }
-
-  # Equation (6) weights each subject contribution by 1 / pi_T(Z), where pi_T is
-  # pi_1 for treated subjects and 1 - pi_1 for controls.
-  pi_t <- .propensity_for_received(ps, treatment_signed)
-
-  if (!is.null(weights)) {
-    if (!is.numeric(weights) || length(weights) != nrow(data) ||
-        any(!is.finite(weights)) || any(weights < 0)) {
-      stop("`weights` must be a nonnegative numeric vector with one value per row.",
-           call. = FALSE)
-    }
-    analysis_weights <- weights / pi_t
-  } else {
-    analysis_weights <- 1 / pi_t
-  }
-
-  # B(X) is the working function class for both the main effect g(X) and the ITE
-  # f(X). Users can include time, baseline covariates, time interactions, spline
-  # basis columns, or other precomputed basis terms in `covariates`.
-  basis_formula <- .basis_formula(covariates)
-  basis <- stats::model.matrix(basis_formula, data = data)
-
-  # Stage 2: estimate f(X) = delta(X). Since the paper's loss contains
-  # T_i f(X_i) / 2, the regression design is B(X) multiplied by T_i / 2 and the
-  # response is the augmented outcome Y - mhat(X).
-  x <- basis * (treatment_signed / 2)
-  colnames(x) <- paste0("ite_", colnames(basis))
-
-  id_vector <- data[[id_name]]
-  time_vector <- data[[time_name]]
-  y <- data[[outcome_name]]
-
-  fit_once <- function(rho_value) {
-    # Stage 1: estimate m(X). This is Equation (5) in the paper. The helper
-    # functions implement V_i(theta)^(-1) through a GLS whitening transform.
-    if (penalty == "lasso") {
-      main_fit <- .fit_lasso_gls(
-        x = basis,
-        y = y,
-        id = id_vector,
-        time = time_vector,
-        covariance = covariance,
-        rho = rho_value,
-        weights = analysis_weights,
-        nfolds = nfolds,
-        lambda = lambda,
-        seed = seed,
-        standardize = standardize,
-        refit = FALSE
-      )
-    } else {
-      main_fit <- .fit_gls(
-        x = basis,
-        y = y,
-        id = id_vector,
-        time = time_vector,
-        covariance = covariance,
-        rho = rho_value,
-        weights = analysis_weights
-      )
-      main_fit$penalty <- "none"
-    }
-
-    main_effect <- as.numeric(basis %*% main_fit$coefficients)
-    residual <- y - main_effect
-
-    # Penalized ALRD performs lasso selection on the treatment-effect basis only.
-    # With `refit = TRUE`, the selected moderators are subsequently refit with
-    # the non-penalized working GLS objective, matching the paper's real-data
-    # analysis where lasso identifies moderators and refitting reduces bias.
-    if (penalty == "lasso") {
-      fit <- .fit_lasso_gls(
-        x = x,
-        y = residual,
-        id = id_vector,
-        time = time_vector,
-        covariance = covariance,
-        rho = rho_value,
-        weights = analysis_weights,
-        nfolds = nfolds,
-        lambda = lambda,
-        seed = seed,
-        standardize = standardize,
-        refit = refit
-      )
-    } else {
-      fit <- .fit_gls(
-        x = x,
-        y = residual,
-        id = id_vector,
-        time = time_vector,
-        covariance = covariance,
-        rho = rho_value,
-        weights = analysis_weights
-      )
-      fit$penalty <- "none"
-      fit$selected_terms <- names(fit$coefficients)
-      fit$selected_covariates <- sub("^ite_", "", names(fit$coefficients))
-    }
-
-    list(
-      fit = fit,
-      main_fit = main_fit,
-      main_effect = main_effect
-    )
-  }
-
-  current_rho <- rho_ctl$initial
-  rho_history <- current_rho
-  rho_converged <- !rho_ctl$estimate
-  fit_bundle <- NULL
-
-  for (iter in seq_len(if (rho_ctl$estimate) rho_ctl$max_iter else 1L)) {
-    fit_bundle <- fit_once(current_rho)
-    if (!rho_ctl$estimate) {
-      break
-    }
-
-    updated_rho <- .estimate_working_rho(
-      residuals = fit_bundle$fit$residuals,
-      id = id_vector,
-      time = time_vector,
-      covariance = covariance,
-      fallback = current_rho
-    )
-    rho_history <- c(rho_history, updated_rho)
-    if (abs(updated_rho - current_rho) < rho_ctl$tol) {
-      current_rho <- updated_rho
-      rho_converged <- TRUE
-      break
-    }
-    current_rho <- updated_rho
-  }
-
-  if (rho_ctl$estimate && !isTRUE(all.equal(fit_bundle$fit$rho, current_rho))) {
-    fit_bundle <- fit_once(current_rho)
-  }
-
-  fit <- fit_bundle$fit
-  main_fit <- fit_bundle$main_fit
-  main_effect <- fit_bundle$main_effect
-
-  out <- c(
-    fit,
-    list(
-      call = match.call(),
-      main_model = main_fit,
-      main_effect = main_effect,
-      ps_model = ps_fit,
-      propensity_scores = ps,
-      propensity_for_received = pi_t,
-      rho_estimation = list(
-        estimated = rho_ctl$estimate,
-        history = rho_history,
-        converged = rho_converged,
-        iterations = length(rho_history) - 1L,
-        tolerance = rho_ctl$tol
-      ),
-      basis_formula = basis_formula,
-      basis_terms = stats::terms(basis_formula, data = data),
-      model_frame = data[, cols, drop = FALSE],
-      id = id_name,
-      time = time_name,
-      treatment = treatment_name,
-      outcome = outcome_name,
-      covariates = covariates
-    )
-  )
-  class(out) <- "alrd_fit"
-  out
+                     rho_tol = 1e-3, weights = NULL,
+                     main_covariates = covariates, ps_covariates = NULL,
+                     main_penalty = NULL, sigma2 = NULL, S = NULL,
+                     main_method = NULL, ps_method = "logistic",
+                     ps_trim = c(0.01, 0.99), alpha = NULL, foldid = NULL,
+                     lambda_rule = c("min", "1se"), glmnet_thresh = NULL) {
+  if (is.character(covariance)) covariance <- match.arg(covariance)
+  .fit_direct(match.call(), parent.frame(), data, TRUE, covariates, ps,
+              match.arg(penalty), refit, nfolds, lambda, seed, standardize,
+              covariance, rho, estimate_rho, rho_max_iter, rho_tol,
+              weights, main_covariates, ps_covariates, main_penalty, sigma2, S,
+              main_method, ps_method, ps_trim, alpha, foldid, match.arg(lambda_rule),
+              glmnet_thresh)
 }
 
 #' Print a longitudinal treatment-effect fit
 #'
-#' Display the working covariance, correlation parameter, convergence status
-#' when estimated, and coefficient count. ALRD also displays the penalty and,
-#' for lasso, the selected lambda and selected-term count.
-#' @param x An object returned by [fit_alrd()] or [fit_lrd()].
-#' @param ... Reserved for future extensions; currently unused.
+#' Report covariance parameters, penalty, coefficient count and empirical loss.
+#' @param x An object returned by [fit_alrd()].
+#' @param ... Reserved for future extensions.
 #' @return The fitted object, invisibly.
-#' @details This is a compact fit description, not an inferential summary.
-#'   It does not report confidence intervals or validate treatment subgroups.
 #' @name print.alrd_fit
 #' @seealso [predict_ite()]
 #' @export
 print.alrd_fit <- function(x, ...) {
-  cat("Augmented longitudinal residual difference learning fit\n")
+  cat("Augmented longitudinal robust direct learning fit\n")
+  .print_direct(x)
+}
+
+.print_direct <- function(x) {
   cat("  Working covariance:", x$covariance, "\n")
-  cat("  Rho:", x$rho, "\n")
-  if (!is.null(x$rho_estimation) && isTRUE(x$rho_estimation$estimated)) {
-    cat("  Rho iterations:", x$rho_estimation$iterations, "\n")
-    cat("  Rho converged:", x$rho_estimation$converged, "\n")
+  if (!identical(x$covariance, "custom")) {
+    cat("  Rho:", x$rho, if (isTRUE(x$rho_estimation$estimated)) "(stage one)" else
+        if (isTRUE(x$rho_estimation$fallback)) "(fallback)" else "(fixed)", "\n")
+    if (!is.null(x$sigma2)) cat("  Working variance:", x$sigma2, "\n")
   }
-  cat("  Penalty:", x$penalty, "\n")
-  if (identical(x$penalty, "lasso")) {
-    cat("  Lambda:", signif(x$lambda, 4), "\n")
+  if (!is.null(x$penalty)) cat("  Penalty:", x$penalty, "\n")
+  if (!is.null(x$lambda)) cat("  Lambda:", signif(x$lambda, 4), "\n")
+  if (x$penalty %in% c("lasso", "elastic_net")) {
     cat("  Selected ITE terms:", length(x$selected_terms), "\n")
   }
   cat("  Coefficients:", length(x$coefficients), "\n")
+  if (!is.null(x$empirical_loss)) cat("  Empirical loss:", x$empirical_loss, "\n")
   invisible(x)
 }

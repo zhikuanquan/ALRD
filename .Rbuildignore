@@ -18,6 +18,9 @@
 ^output$
 ^tmp$
 ^scripts$
-^README\.Rmd$
 ^docs$
+^library-read-.*$
+^ALRD_.*\.tar\.gz$
+^README\.Rmd$
+^data-raw$
 ^cran-comments\.md$

@@ -25,28 +25,14 @@
   1 / (1 + exp(-x))
 }
 
-.check_covariates <- function(covariates, data) {
-  if (is.null(covariates)) {
-    return(character())
-  }
-
-  if (!is.character(covariates)) {
-    stop("`covariates` must be a character vector of column names.", call. = FALSE)
-  }
-
-  missing_cols <- setdiff(covariates, names(data))
-  if (length(missing_cols) > 0L) {
-    stop(
-      sprintf("The following covariates are missing from `data`: %s.",
-              paste(missing_cols, collapse = ", ")),
-      call. = FALSE
-    )
-  }
-
-  covariates
-}
-
 .binary_treatment <- function(x) {
+  if (!is.atomic(x) || !is.null(dim(x))) {
+    stop("Treatment must be a one-dimensional atomic vector.", call. = FALSE)
+  }
+  if (anyNA(x) || ((is.factor(x) || is.character(x)) &&
+                   (anyNA(as.character(x)) || any(!nzchar(trimws(as.character(x))))))) {
+    stop("Treatment labels must not be missing or blank.", call. = FALSE)
+  }
   if (is.logical(x)) {
     return(as.integer(x))
   }
@@ -85,13 +71,6 @@
   # The paper's treatment coding is T = 1 for treatment and T = -1 for control.
   # This helper is the single conversion point for users who provide a more
   # common 0/1 binary treatment variable.
-  if (is.numeric(x)) {
-    unique_x <- sort(unique(stats::na.omit(x)))
-    if (all(unique_x %in% c(-1, 1))) {
-      return(as.numeric(x))
-    }
-  }
-
   2 * .binary_treatment(x) - 1
 }
 
@@ -100,13 +79,13 @@
     return(rep(0.5, n))
   }
 
-  if (length(ps) == 1L) {
+  if (length(ps) == 1L && is.null(dim(ps))) {
     ps <- rep(ps, n)
   }
 
-  if (!is.numeric(ps) || length(ps) != n || any(!is.finite(ps)) ||
+  if (!is.numeric(ps) || !is.null(dim(ps)) || length(ps) != n || any(!is.finite(ps)) ||
       any(ps <= 0) || any(ps >= 1)) {
-    stop("`ps` must be a probability or a numeric vector of probabilities, one per row.",
+    stop("Supply `ps` as one probability or one per row, strictly between 0 and 1.",
          call. = FALSE)
   }
 
@@ -115,345 +94,244 @@
 
 .propensity_for_received <- function(ps, treatment_signed) {
   # Convert pi_1(Z) into pi_T(Z): use pi_1 for treated subjects and 1 - pi_1
-  # for controls. This is the denominator in Equations (3), (5), and (6).
+  # for controls. A single probability weights the full subject trajectory.
   ifelse(treatment_signed == 1, ps, 1 - ps)
 }
 
+.check_data_frame <- function(data) {
+  if (!is.data.frame(data) || !nrow(data) || !ncol(data) || anyNA(names(data)) ||
+      any(!nzchar(names(data))) || anyDuplicated(names(data))) {
+    stop("Supply a nonempty data frame with unique column names.", call. = FALSE)
+  }
+}
+
+.check_numeric_column <- function(x, name, role) {
+  if (!is.numeric(x) || !is.null(dim(x))) {
+    stop(sprintf("Use a finite numeric vector for `%s` (column '%s').", role, name),
+         call. = FALSE)
+  }
+  bad <- match(FALSE, is.finite(x))
+  if (!is.na(bad)) {
+    stop(sprintf("Use finite numeric values for `%s`. Column '%s' has a missing or nonfinite value at row %d.",
+                 role, name, bad), call. = FALSE)
+  }
+}
+
+.check_schedule <- function(id, time, time_name) {
+  .check_id(id)
+  .check_numeric_column(time, time_name, "time")
+  duplicate <- anyDuplicated(data.frame(id = id, time = time))
+  if (duplicate) {
+    stop(sprintf("Each subject must have distinct measurement times. Duplicate subject/time pair at row %d.",
+                 duplicate), call. = FALSE)
+  }
+}
+
 .validate_complete_data <- function(data, cols) {
-  incomplete <- !stats::complete.cases(data[, cols, drop = FALSE])
-  if (any(incomplete)) {
-    stop("Rows used by the model must not contain missing values.", call. = FALSE)
+  used <- as.data.frame(data)[, unique(cols), drop = FALSE]
+  bad <- names(used)[!vapply(used, is.atomic, logical(1))]
+  if (length(bad)) {
+    stop(sprintf("Use ordinary predictor and response columns. Unnest list columns first (%s).",
+                 paste(bad, collapse = ", ")), call. = FALSE)
+  }
+  for (name in names(used)) {
+    x <- used[[name]]
+    if (is.factor(x) && anyNA(levels(x))) x <- as.character(x)
+    bad <- match(TRUE, if (is.numeric(x)) !is.finite(x) else is.na(x))
+    if (!is.na(bad)) {
+      row <- (bad - 1L) %% nrow(used) + 1L
+      stop(sprintf("Column '%s' has a missing or nonfinite value at row %d.", name, row),
+           call. = FALSE)
+    }
   }
   invisible(TRUE)
 }
 
-.basis_formula <- function(covariates) {
-  # B(X) defines the working function class for f(X) and g(X). Keeping this as
-  # a formula/model.matrix path allows ordinary columns, factors, and pre-built
-  # spline or interaction basis columns to be handled consistently.
-  if (length(covariates) == 0L) {
-    stats::as.formula("~ 1")
-  } else {
-    stats::reformulate(covariates)
+# Section S5.1: C_i = sqrt(a_i / pi_Ti) L_i^{-1}, where L_i L_i' = V_i.
+# Transform each block once, retaining original row order for fitting and CV.
+.transform_gls <- function(x, y, id, time, covariance, rho, sigma2, weights,
+                           fixed = NULL) {
+  xy <- cbind(y, x)
+  if (!is.null(fixed)) {
+    sigma2 <- 1
+    for (i in seq_along(fixed$rows)) {
+      idx <- fixed$rows[[i]]
+      xy[idx, ] <- forwardsolve(fixed$factors[[i]], xy[idx, , drop = FALSE])
+    }
+  } else if (covariance != "independence") {
+    for (idx in .subject_rows(id, time)) {
+      r <- .correlation_matrix(time[idx], covariance, rho)
+      xy[idx, ] <- forwardsolve(t(chol(r)), xy[idx, , drop = FALSE])
+    }
   }
+  # Form the square roots first if the ratio alone would overflow or vanish.
+  scale <- sqrt(weights / sigma2)
+  if (any(!is.finite(scale) | scale == 0)) scale <- sqrt(weights) / sqrt(sigma2)
+  xy <- xy * scale
+  if (any(!is.finite(xy))) {
+    stop("Nonfinite transformed design. Check covariance and inverse weights.", call. = FALSE)
+  }
+  list(x = xy[, -1L, drop = FALSE], y = xy[, 1L])
 }
 
-.fit_gls <- function(x, y, id, time, covariance, rho, weights = NULL) {
-  # Minimize sum_i w_i (y_i - X_i beta)' V_i^(-1) (y_i - X_i beta).
-  # Each subject block is premultiplied by chol(V_i^(-1)), converting the
-  # working-covariance loss into ordinary least squares on whitened data.
-  if (is.null(weights)) {
-    weights <- rep(1, length(y))
-  }
-
-  keep <- weights > 0
-  if (!all(keep)) {
-    x <- x[keep, , drop = FALSE]
-    y <- y[keep]
-    id <- id[keep]
-    time <- time[keep]
-    weights <- weights[keep]
-  }
-
-  x_out <- matrix(NA_real_, nrow = 0L, ncol = ncol(x))
-  y_out <- numeric()
-
-  for (subject in unique(id)) {
-    idx <- which(id == subject)
-    ord <- order(time[idx])
-    idx <- idx[ord]
-
-    # V_i(theta) is represented as a working correlation matrix here. A future
-    # extension could multiply by a subject/time-specific variance model before
-    # whitening, but the current paper examples focus on correlation structure.
-    r <- .correlation_matrix(time[idx], covariance, rho)
-    rinv_chol <- chol(solve(r))
-    sw <- sqrt(weights[idx])
-
-    # The inverse-propensity and optional user weights enter as sqrt(w) after
-    # the covariance whitening, producing the same weighted quadratic objective.
-    x_block <- rinv_chol %*% x[idx, , drop = FALSE]
-    y_block <- as.vector(rinv_chol %*% y[idx])
-    x_out <- rbind(x_out, x_block * sw)
-    y_out <- c(y_out, y_block * sw)
-  }
-
-  qr_fit <- qr(x_out)
-  coef <- qr.coef(qr_fit, y_out)
-  names(coef) <- colnames(x)
-  fitted_values <- as.vector(x %*% coef)
-  residuals <- y - fitted_values
-
-  list(
-    coefficients = coef,
-    fitted.values = fitted_values,
-    residuals = residuals,
-    rank = qr_fit$rank,
-    df.residual = nrow(x_out) - qr_fit$rank,
-    covariance = covariance,
-    rho = rho
-  )
+# QR gives X[, omitted] = X[, kept] %*% map. These are the linear
+# restrictions a new row must satisfy to have a unique fitted value.
+.estimability <- function(q) {
+  r <- q$rank
+  if (r == length(q$pivot)) return(NULL)
+  keep <- seq_len(r)
+  omit <- seq.int(r + 1L, length(q$pivot))
+  R <- qr.R(q)
+  # Express both sides in units of the training column norms so that
+  # neither the overall whitening scale nor predictor units set the tolerance.
+  scale <- apply(abs(R), 2L, max)
+  scale[scale == 0] <- if (r) scale[1L] else 1
+  R <- sweep(R, 2L, scale, "/")
+  map <- if (r) {
+    backsolve(R[keep, keep, drop = FALSE], R[keep, omit, drop = FALSE])
+  } else matrix(0, 0L, length(omit))
+  list(keep = q$pivot[keep], omit = q$pivot[omit], map = map,
+       scale = scale[order(q$pivot)])
 }
 
-.transform_gls <- function(x, y, id, time, covariance, rho, weights = NULL) {
-  # Same whitening transform as `.fit_gls()`, but returns the transformed design
-  # and response for penalized fitting. glmnet can then solve the lasso version
-  # of the paper's weighted working-covariance objective.
-  if (is.null(weights)) {
-    weights <- rep(1, length(y))
+.check_estimable <- function(fit, x, role) {
+  info <- fit$estimability
+  if (is.null(info)) return(invisible(TRUE))
+  z <- sweep(x, 2L, info$scale, "/")
+  size <- apply(abs(z), 1L, max)
+  size[size == 0] <- 1
+  z <- z / size
+  residual <- z[, info$omit, drop = FALSE] - z[, info$keep, drop = FALSE] %*% info$map
+  tol <- sqrt(.Machine$double.eps) *
+    outer(sqrt(rowSums(z^2)), sqrt(1 + colSums(info$map^2)))
+  bad <- which(rowSums(!is.finite(residual) | abs(residual) > tol) > 0)
+  if (length(bad)) {
+    stop(sprintf("The %s prediction is not estimable for row %d of the supplied design. Check the rank-deficient basis or use a regularized fit.",
+                 role, bad[1L]), call. = FALSE)
   }
-
-  keep <- weights > 0
-  if (!all(keep)) {
-    x <- x[keep, , drop = FALSE]
-    y <- y[keep]
-    id <- id[keep]
-    time <- time[keep]
-    weights <- weights[keep]
-  }
-
-  x_out <- matrix(NA_real_, nrow = 0L, ncol = ncol(x))
-  y_out <- numeric()
-  id_out <- id[0L]
-
-  for (subject in unique(id)) {
-    idx <- which(id == subject)
-    ord <- order(time[idx])
-    idx <- idx[ord]
-    r <- .correlation_matrix(time[idx], covariance, rho)
-    rinv_chol <- chol(solve(r))
-    sw <- sqrt(weights[idx])
-
-    x_block <- rinv_chol %*% x[idx, , drop = FALSE]
-    y_block <- as.vector(rinv_chol %*% y[idx])
-    x_out <- rbind(x_out, x_block * sw)
-    y_out <- c(y_out, y_block * sw)
-    id_out <- c(id_out, id[idx])
-  }
-
-  list(x = x_out, y = y_out, id = id_out)
+  invisible(TRUE)
 }
 
-.cluster_fold_id <- function(id, nfolds = 5L, seed = NULL) {
+# Use a relative numerical rank tolerance. The lm.fit default can discard
+# linearly independent predictors with large offsets, such as calendar times.
+.qr_tol <- function(x) 8 * max(dim(x)) * .Machine$double.eps
+
+.least_squares <- function(x, y) {
+  fit <- stats::lm.fit(x, y, tol = .qr_tol(x))
+  beta <- fit$coefficients
+  beta[is.na(beta)] <- 0
+  out <- list(coefficients = beta, rank = fit$rank, df.residual = fit$df.residual)
+  out$estimability <- .estimability(fit$qr)
+  out
+}
+
+.cluster_fold_id <- function(id, treatment, nfolds, seed) {
   # The simulation study chooses cross-validation folds at the subject level so
   # repeated observations from one individual never appear in both training and
   # validation folds. This avoids leakage across correlated measurements.
   subjects <- unique(id)
-  nfolds <- min(as.integer(nfolds), length(subjects))
-  if (nfolds < 2L) {
-    stop("`nfolds` must be at least 2 and no larger than the number of subjects.",
+  arms <- treatment[match(subjects, id)]
+  if (min(sum(arms == 1), sum(arms == -1)) < 2L) {
+    stop("Cross-validation requires at least two subjects per treatment arm.",
          call. = FALSE)
   }
-
-  if (!is.null(seed)) {
-    old_seed <- if (exists(".Random.seed", envir = .GlobalEnv)) {
-      get(".Random.seed", envir = .GlobalEnv)
-    } else {
-      NULL
-    }
-    on.exit({
-      if (is.null(old_seed)) {
-        rm(".Random.seed", envir = .GlobalEnv)
-      } else {
-        assign(".Random.seed", old_seed, envir = .GlobalEnv)
-      }
-    }, add = TRUE)
-    set.seed(seed)
+  if (!is.numeric(nfolds) || !is.null(dim(nfolds)) || length(nfolds) != 1L || !is.finite(nfolds) ||
+      nfolds < 2L || nfolds != floor(nfolds)) {
+    stop("`nfolds` must be an integer of at least two.", call. = FALSE)
   }
+  nfolds <- as.integer(min(nfolds, length(subjects)))
 
-  shuffled <- sample(subjects, length(subjects))
-  subject_fold <- rep(seq_len(nfolds), length.out = length(shuffled))
-  names(subject_fold) <- as.character(shuffled)
-  as.integer(subject_fold[as.character(id)])
+  # Deal subjects across folds within each arm. Every training split
+  # contains both arms, including when only two folds are requested.
+  shuffled <- order(arms, .with_seed(seed, stats::runif(length(subjects))))
+  fold <- integer(length(subjects))
+  fold[shuffled] <- rep_len(seq_len(nfolds), length(subjects))
+  fold[match(id, subjects)]
 }
 
-.fit_lasso_gls <- function(x, y, id, time, covariance, rho, weights = NULL,
-                           nfolds = 5L, lambda = NULL, seed = NULL,
-                           standardize = TRUE, refit = TRUE,
-                           selection_tol = 1e-8) {
-  if (!requireNamespace("glmnet", quietly = TRUE)) {
-    stop("The `glmnet` package is required when `penalty = \"lasso\"`.",
-         call. = FALSE)
-  }
-
-  transformed <- .transform_gls(x, y, id, time, covariance, rho, weights)
-  foldid <- .cluster_fold_id(transformed$id, nfolds = nfolds, seed = seed)
-
-  # Do not penalize the intercept in the linear ITE/main-effect basis. All other
-  # columns receive the L1 penalty described in Equation (8).
-  penalty_factor <- rep(1, ncol(x))
-  penalty_factor[grepl("Intercept", colnames(x), fixed = TRUE)] <- 0
-
-  # glmnet sees an ordinary gaussian lasso problem because `.transform_gls()`
-  # has already encoded V_i(theta)^(-1) and 1 / pi_T(Z) in the transformed data.
-  cv_fit <- glmnet::cv.glmnet(
-    x = transformed$x,
-    y = transformed$y,
-    alpha = 1,
-    family = "gaussian",
-    intercept = FALSE,
-    standardize = standardize,
-    foldid = foldid,
-    lambda = lambda,
-    penalty.factor = penalty_factor
-  )
-
-  lambda_min <- cv_fit$lambda.min
-  coef_lasso <- as.numeric(stats::coef(cv_fit, s = lambda_min))[-1L]
-  names(coef_lasso) <- colnames(x)
-  selected <- abs(coef_lasso) > selection_tol
-  selected[penalty_factor == 0] <- TRUE
-
-  # The paper's real-data analysis uses lasso for moderator selection and then
-  # refits without penalty to reduce shrinkage bias in the reported ITE
-  # coefficients. `refit = TRUE` implements that post-selection GLS refit.
-  if (refit && any(selected)) {
-    refit_fit <- .fit_gls(
-      x = x[, selected, drop = FALSE],
-      y = y,
-      id = id,
-      time = time,
-      covariance = covariance,
-      rho = rho,
-      weights = weights
-    )
-    coef_final <- rep(0, ncol(x))
-    names(coef_final) <- colnames(x)
-    coef_final[selected] <- refit_fit$coefficients
-    fitted_values <- as.vector(x %*% coef_final)
-    residuals <- y - fitted_values
-  } else {
-    refit_fit <- NULL
-    coef_final <- coef_lasso
-    fitted_values <- as.vector(x %*% coef_final)
-    residuals <- y - fitted_values
-  }
-
-  selected_terms <- names(coef_lasso)[abs(coef_lasso) > selection_tol]
-
-  list(
-    coefficients = coef_final,
-    lasso_coefficients = coef_lasso,
-    fitted.values = fitted_values,
-    residuals = residuals,
-    rank = sum(selected),
-    df.residual = length(y) - sum(selected),
-    covariance = covariance,
-    rho = rho,
-    penalty = "lasso",
-    lambda = lambda_min,
-    lambda_1se = cv_fit$lambda.1se,
-    alpha = 1,
-    cv_model = cv_fit,
-    nfolds = length(unique(foldid)),
-    selected_terms = selected_terms,
-    selected_covariates = sub("^ite_", "", selected_terms),
-    refit_model = refit_fit,
-    refit = refit
-  )
-}
-
-.clamp_rho <- function(rho) {
-  min(max(rho, -0.95), 0.95)
-}
-
-.estimate_exchangeable_rho <- function(residuals, id, fallback) {
-  sigma2 <- mean(residuals^2, na.rm = TRUE)
-  if (!is.finite(sigma2) || sigma2 <= 0) {
-    return(fallback)
-  }
-
-  numerator <- 0
-  n_pairs <- 0
-  for (subject in unique(id)) {
-    r <- residuals[id == subject]
-    if (length(r) < 2L) {
-      next
-    }
-    pair_index <- utils::combn(seq_along(r), 2L)
-    numerator <- numerator + sum(r[pair_index[1L, ]] * r[pair_index[2L, ]])
-    n_pairs <- n_pairs + ncol(pair_index)
-  }
-
-  if (n_pairs == 0L) {
-    return(fallback)
-  }
-
-  rho <- numerator / (n_pairs * sigma2)
-  if (!is.finite(rho)) {
-    fallback
-  } else {
-    .clamp_rho(rho)
-  }
-}
-
-.estimate_ar1_rho <- function(residuals, id, time, fallback) {
-  sigma2 <- mean(residuals^2, na.rm = TRUE)
-  if (!is.finite(sigma2) || sigma2 <= 0) {
-    return(fallback)
-  }
-
-  observed_corr <- numeric()
-  lag <- numeric()
-
-  for (subject in unique(id)) {
-    idx <- which(id == subject)
-    if (length(idx) < 2L) {
-      next
-    }
-    idx <- idx[order(time[idx])]
-    pair_index <- utils::combn(seq_along(idx), 2L)
-    pair_lag <- abs(as.numeric(time[idx[pair_index[1L, ]]]) -
-                    as.numeric(time[idx[pair_index[2L, ]]]))
-    keep <- pair_lag > 0
-    if (!any(keep)) {
-      next
-    }
-
-    observed_corr <- c(
-      observed_corr,
-      residuals[idx[pair_index[1L, keep]]] *
-        residuals[idx[pair_index[2L, keep]]] / sigma2
-    )
-    lag <- c(lag, pair_lag[keep])
-  }
-
-  if (length(observed_corr) == 0L) {
-    return(fallback)
-  }
-
-  objective <- function(rho) {
-    sum((observed_corr - rho^lag)^2, na.rm = TRUE)
-  }
-
-  # Negative bases are not real-valued for fractional time gaps.
-  lower <- if (any(lag != round(lag))) 0 else -0.95
-  estimated <- tryCatch(
-    stats::optimize(objective, interval = c(lower, 0.95))$minimum,
-    error = function(e) fallback
-  )
-
-  if (!is.finite(estimated)) {
-    fallback
-  } else {
-    .clamp_rho(estimated)
-  }
-}
-
-.estimate_working_rho <- function(residuals, id, time, covariance, fallback) {
-  covariance <- match.arg(covariance, c("independence", "exchangeable", "ar1"))
-  if (covariance == "independence") {
-    return(0)
-  }
-
+# Define the admissible domain from the intended measurement schedules.
+# It must cover the validation schedules as well as the training blocks.
+.rho_lower <- function(id, time, covariance) {
   if (covariance == "exchangeable") {
-    updated <- .estimate_exchangeable_rho(residuals, id, fallback)
-    largest_cluster <- max(tabulate(match(id, unique(id))))
-    lower <- if (largest_cluster > 1L) -1 / (largest_cluster - 1L) else -0.95
-    return(max(updated, lower + 1e-6))
+    largest <- max(tabulate(match(id, unique(id))))
+    if (largest > 1L) return(max(-0.95, -1 / (largest - 1L) + 1e-6))
+  }
+  if (covariance == "ar1") {
+    time <- as.numeric(time)
+    lag <- time - time[match(id, id)]
+    if (any(!is.finite(lag))) stop("Rescale `time` to give finite time gaps.", call. = FALSE)
+    if (any(lag != round(lag))) return(0)
+  }
+  -0.95
+}
+
+.estimate_working_rho <- function(residuals, id, time, covariance, fallback,
+                                  lower = .rho_lower(id, time, covariance)) {
+  covariance <- match.arg(covariance, c("independence", "exchangeable", "ar1"))
+  if (covariance == "independence") return(0)
+  variance <- mean(residuals^2)
+  if (!is.finite(variance) || variance <= 0 || !anyDuplicated(id)) return(fallback)
+
+  blocks <- split(seq_along(id), id, drop = TRUE)
+  # Standardize before accumulating pair products. A finite variance can
+  # still overflow when multiplied by the total number of pairs.
+  residuals <- residuals / sqrt(variance)
+  if (covariance == "exchangeable") {
+    # Sum over all distinct within-subject pairs without making pair matrices.
+    products <- vapply(blocks, function(ii) {
+      r <- residuals[ii]
+      (sum(r)^2 - sum(r^2)) / 2
+    }, numeric(1))
+    rho <- sum(products) / sum(choose(lengths(blocks), 2))
+    return(max(lower, min(0.95, rho)))
   }
 
-  .estimate_ar1_rho(residuals, id, time, fallback)
+  pairs <- do.call(cbind, lapply(blocks[lengths(blocks) > 1L], utils::combn, m = 2L))
+  time <- as.numeric(time)
+  lag <- abs(time[pairs[1L, ]] - time[pairs[2L, ]])
+  if (any(!is.finite(lag))) stop("Rescale `time` to give finite time gaps.", call. = FALSE)
+  observed <- residuals[pairs[1L, ]] * residuals[pairs[2L, ]]
+  # Collapse equal gaps without changing pair weights. Dropping the sum
+  # of squared observed products leaves the same minimizer.
+  gaps <- unique(lag)
+  group <- match(lag, gaps)
+  count <- tabulate(group)
+  total <- as.numeric(rowsum(observed, group, reorder = FALSE))
+  objective <- function(rho) {
+    predicted <- rho^gaps
+    sum(predicted * (count * predicted - 2 * total))
+  }
+  # Multiple lag lengths can yield several local minima on the same
+  # side of zero. Scan for competing basins and refine them separately.
+  # Keep the original whole-interval result for an isolated minimum.
+  search_interval <- function(lo, hi, fn = objective, tol = .Machine$double.eps^0.25) {
+    grid <- seq(lo, hi, length.out = 65L)
+    values <- vapply(grid, fn, numeric(1))
+    mid <- seq.int(2L, length(grid) - 1L)
+    left <- values[mid - 1L]
+    right <- values[mid + 1L]
+    local <- mid[values[mid] <= pmin(left, right) & values[mid] < pmax(left, right)]
+    best <- stats::optimize(fn, c(lo, hi), tol = tol)$minimum
+    competing <- local[abs(grid[local] - best) > (hi - lo) / 64]
+    minima <- vapply(competing, function(i) {
+      stats::optimize(fn, grid[c(i - 1L, i + 1L)], tol = tol)$minimum
+    }, numeric(1))
+    c(lo, hi, best, minima)
+  }
+  candidates <- search_interval(0, 0.95)
+  if (min(gaps) < 1) {
+    # For short intervals the optimum can lie far below the absolute
+    # tolerance in rho. Also search on the shortest-gap correlation scale.
+    gap <- min(gaps)
+    to_rho <- function(u) pmin(0.95, u^(1 / gap))
+    short <- search_interval(0, 0.95^gap, function(u) objective(to_rho(u)),
+                             tol = sqrt(.Machine$double.eps))
+    candidates <- c(candidates, to_rho(short), .Machine$double.xmin * .Machine$double.eps)
+  }
+  if (lower < 0 && all(gaps == round(gaps)) && any(gaps %% 2 != 0)) {
+    candidates <- c(candidates, search_interval(lower, 0))
+  }
+  candidates[which.min(vapply(candidates, objective, numeric(1)))]
 }
 
 .rho_control <- function(covariance, rho, estimate_rho, rho_max_iter, rho_tol) {
@@ -461,17 +339,19 @@
   if (is.null(estimate_rho)) {
     estimate_rho <- is.null(rho) && covariance != "independence"
   }
-  if (!is.logical(estimate_rho) || length(estimate_rho) != 1L || is.na(estimate_rho)) {
+  if (!is.logical(estimate_rho) || !is.null(dim(estimate_rho)) ||
+      length(estimate_rho) != 1L || is.na(estimate_rho)) {
     stop("`estimate_rho` must be TRUE or FALSE.", call. = FALSE)
   }
   if (covariance == "independence") {
     estimate_rho <- FALSE
   }
-  if (!is.numeric(rho_max_iter) || length(rho_max_iter) != 1L ||
-      !is.finite(rho_max_iter) || rho_max_iter < 1L) {
+  if (!is.numeric(rho_max_iter) || !is.null(dim(rho_max_iter)) ||
+      length(rho_max_iter) != 1L || !is.finite(rho_max_iter) || rho_max_iter < 1L ||
+      rho_max_iter != floor(rho_max_iter) || rho_max_iter > .Machine$integer.max) {
     stop("`rho_max_iter` must be a positive integer.", call. = FALSE)
   }
-  if (!is.numeric(rho_tol) || length(rho_tol) != 1L ||
+  if (!is.numeric(rho_tol) || !is.null(dim(rho_tol)) || length(rho_tol) != 1L ||
       !is.finite(rho_tol) || rho_tol <= 0) {
     stop("`rho_tol` must be a positive finite number.", call. = FALSE)
   }
@@ -479,22 +359,20 @@
   list(
     estimate = estimate_rho,
     initial = .default_rho(covariance, rho),
-    max_iter = as.integer(rho_max_iter),
     tol = rho_tol
   )
 }
 
 .default_rho <- function(covariance, rho) {
   # `rho` is the working correlation parameter theta in the paper notation. It
-  # can be supplied by users or used as the starting value for iterative
-  # residual-based estimation.
+  # can be fixed by the user or used as a fallback for a first-stage estimate.
   covariance <- match.arg(covariance, c("independence", "exchangeable", "ar1"))
   if (!is.null(rho)) {
-    if (!is.numeric(rho) || length(rho) != 1L || !is.finite(rho) ||
+    if (!is.numeric(rho) || !is.null(dim(rho)) || length(rho) != 1L || !is.finite(rho) ||
         rho <= -0.99 || rho >= 0.99) {
       stop("`rho` must be a finite number between -0.99 and 0.99.", call. = FALSE)
     }
-    return(rho)
+    if (covariance != "independence") return(rho)
   }
 
   if (covariance == "independence") {
@@ -526,6 +404,7 @@
   }
 
   distance <- abs(outer(as.numeric(time), as.numeric(time), "-"))
+  if (any(!is.finite(distance))) stop("Rescale `time` to give finite time gaps.", call. = FALSE)
   if (anyDuplicated(time)) {
     stop("AR(1) requires distinct measurement times within each subject.", call. = FALSE)
   }

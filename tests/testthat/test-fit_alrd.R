@@ -6,9 +6,9 @@ test_that("fit_alrd returns finite ITE predictions", {
     id = rep(seq_len(n_id), each = n_time),
     time = rep(seq_len(n_time), times = n_id)
   )
-  dat$x1 <- rnorm(nrow(dat))
+  dat$x1 <- rep(rnorm(n_id), each = n_time)
   dat$x2 <- rbinom(nrow(dat), 1, 0.4)
-  dat$a <- rbinom(nrow(dat), 1, plogis(-0.1 + 0.5 * dat$x1))
+  dat$a <- rep(rbinom(n_id, 1, 0.5), each = n_time)
   dat$y <- 1 + 0.4 * dat$x1 - 0.3 * dat$x2 +
     dat$a * (0.6 + 0.2 * dat$x1) + rnorm(nrow(dat), sd = 0.5)
 
@@ -36,7 +36,7 @@ test_that("fit_lrd returns finite ITE predictions", {
     time = rep(1:2, times = 30),
     x = rnorm(60)
   )
-  dat$a <- rbinom(nrow(dat), 1, 0.5)
+  dat$a <- rep(rbinom(30, 1, 0.5), each = 2)
   dat$y <- 2 + dat$x + dat$a * (0.5 + dat$x) + rnorm(nrow(dat))
 
   fit <- fit_lrd(
@@ -65,6 +65,7 @@ test_that("simulate_alrd_data creates paper-style longitudinal data", {
 })
 
 test_that("lasso ALRD exposes selected terms and tuning output", {
+  skip_if_not_installed("glmnet")
   dat <- simulate_alrd_data(n = 45, scenario = 1, seed = 25)
   covs <- c("time", paste0("z", 1:4), paste0("z", 11:12),
             paste0("time_z", c(1:4, 11:12)))
@@ -110,7 +111,8 @@ test_that("ALRD estimates rho when rho is omitted", {
 
   expect_true(fit$rho_estimation$estimated)
   expect_true(is.finite(fit$rho))
-  expect_true(length(fit$rho_estimation$history) >= 2)
+  expect_equal(fit$rho_estimation$iterations, 1L)
+  expect_equal(tail(fit$rho_estimation$history, 1), fit$rho)
 })
 
 test_that("supplied rho is fixed", {
@@ -130,5 +132,6 @@ test_that("supplied rho is fixed", {
   )
 
   expect_false(fit$rho_estimation$estimated)
+  expect_equal(fit$rho_estimation$iterations, 0L)
   expect_equal(fit$rho, 0.5)
 })

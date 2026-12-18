@@ -7,30 +7,38 @@
 \title{ALRD: longitudinal treatment-effect estimation}
 \description{
 Tools for continuous repeated outcomes with binary baseline treatment.
-Begin with \code{\link[=simulate_alrd_data]{simulate_alrd_data()}}, fit with \code{\link[=fit_lrd]{fit_lrd()}} or \code{\link[=fit_alrd]{fit_alrd()}},
+Start with the example data \link{alrd_study}, fit with \code{\link[=fit_alrd]{fit_alrd()}},
 then evaluate contrasts with \code{\link[=predict_ite]{predict_ite()}}. \code{\link[=estimate_ps]{estimate_ps()}} supplies
-logistic assignment scores and \code{\link[=working_covariance]{working_covariance()}} inspects correlations.
+assignment scores. \code{\link[=covariance_blocks]{covariance_blocks()}} recovers the working
+matrices used to fit the contrast.
 }
 \details{
 Read \code{vignette("alrd-introduction", package = "ALRD")} for a
-complete workflow. This development version has known limitations in
-factor prediction, zero observation weights,
-and full-pipeline cross-validation. See the individual help pages before
-use. Missing model data are rejected, not automatically imputed or deleted.
+complete workflow. Use one baseline assignment per subject. Fit
+treatment-specific marginal means to estimate the augmentation and
+common working covariance, then hold all nuisance estimates fixed while
+estimating the ITE. Each validation split repeats internal estimation.
+Reuse subject splits with \code{\link[=make_subject_folds]{make_subject_folds()}} and check overlap,
+weight concentration and rank with \code{\link[=alrd_diagnostics]{alrd_diagnostics()}}.
 }
 \section{Choosing a function}{
 
-Use \code{\link[=fit_lrd]{fit_lrd()}} for an unaugmented, unpenalized contrast model, or
-\code{\link[=fit_alrd]{fit_alrd()}} for main-effect augmentation with optional lasso selection.
-\code{\link[=predict_ite]{predict_ite()}} evaluates the full treated-minus-control contrast rather
-than the fitted treatment contribution. Pass known design probabilities
-explicitly in randomized studies. For baseline observational treatment,
-use \code{\link[=estimate_ps]{estimate_ps()}} on one row per subject and map scores to visits.
+\code{\link[=fit_alrd]{fit_alrd()}} uses the average of the two
+arm predictions. It supports formula designs, least squares, ridge,
+lasso, elastic net and quadratic roughness penalties. \code{\link[=predict_ite]{predict_ite()}} evaluates
+the full treated-minus-control contrast. Pass known design probabilities
+explicitly in randomized studies. In observational studies specify
+baseline confounders via \code{ps_covariates}. \code{\link[=check_alrd_data]{check_alrd_data()}} inspects
+the design. \code{\link[=gam_learner]{gam_learner()}} and \code{\link[=ridge_ps]{ridge_ps()}} configure nuisance models.
+\code{\link[=validate_alrd]{validate_alrd()}} and \code{\link[=compare_alrd]{compare_alrd()}} evaluate entire procedures.
+\code{\link[=plot_ite]{plot_ite()}} and \code{\link[=plot_overlap]{plot_overlap()}} show profiles and treatment overlap.
+\code{\link[=recommend_treatment]{recommend_treatment()}} and \code{\link[=summarize_subgroups]{summarize_subgroups()}} describe rules on
+a specified visit grid.
 }
 
 \seealso{
-\code{\link[=fit_alrd]{fit_alrd()}}, \code{\link[=fit_lrd]{fit_lrd()}}, \code{\link[=predict_ite]{predict_ite()}}, \code{\link[=estimate_ps]{estimate_ps()}},
-\code{\link[=working_covariance]{working_covariance()}}, \code{\link[=simulate_alrd_data]{simulate_alrd_data()}}
+\code{\link[=fit_alrd]{fit_alrd()}}, \code{\link[=predict_ite]{predict_ite()}}, \code{\link[=estimate_ps]{estimate_ps()}},
+\code{\link[=working_covariance]{working_covariance()}}, \code{\link[=balance_alrd]{balance_alrd()}}
 }
 \author{
 \strong{Maintainer}: Zhikuan Quan \email{zkquan@ucdavis.edu}
@@ -38,13 +46,9 @@ use \code{\link[=estimate_ps]{estimate_ps()}} on one row per subject and map sco
 Authors:
 \itemize{
   \item Zhikuan Quan \email{zkquan@ucdavis.edu}
-}
-
-Other contributors:
-\itemize{
-  \item Steven Rollins \email{smrollins@health.ucdavis.edu} [contributor]
-  \item Ana-Maria Iosif \email{aiosif@health.ucdavis.edu} [contributor]
-  \item Shuai Chen \email{shschen@health.ucdavis.edu} [contributor]
+  \item Steven Michael Rollins
+  \item Ana-Maria Iosif
+  \item Shuai Chen
 }
 
 }
