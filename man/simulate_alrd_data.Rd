@@ -58,8 +58,8 @@ main effect in scenario 1 and a squared main effect in scenario 2.
 Scenarios 3 and 4 use logistic assignment with predictor
 z1 - z2 + z11 - z12, and respectively linear and squared main effects.
 Scenario 5 uses randomized treatment, a squared main effect, and nonlinear
-ITE terms z + 5\emph{z^2 for z1, z2, z11, and z12, with signs +, -, +, -.
-For scenarios 1--4 these moderators enter as z + time}z.
+ITE terms z + 5 * z^2 for z1, z2, z11, and z12, with signs +, -, +, -.
+For scenarios 1--4 these moderators enter as z + time * z.
 Each ITE also has intercept 0.5 and time slope 0.3.
 
 These are properties of the data-generating mechanism, not automatic labels

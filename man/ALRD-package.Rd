@@ -40,5 +40,12 @@ Authors:
   \item Zhikuan Quan \email{zkquan@ucdavis.edu}
 }
 
+Other contributors:
+\itemize{
+  \item Steven Rollins \email{smrollins@health.ucdavis.edu} [contributor]
+  \item Ana-Maria Iosif \email{aiosif@health.ucdavis.edu} [contributor]
+  \item Shuai Chen \email{shschen@health.ucdavis.edu} [contributor]
+}
+
 }
 \keyword{package}
